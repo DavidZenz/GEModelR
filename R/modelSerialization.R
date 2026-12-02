@@ -197,7 +197,12 @@
   }
 
   current = .serialization_current_package_lineage()
-  if (identical(lineage, current)) {
+  previous_release = current
+  previous_release$version = "0.1.0"
+  # 0.1.1 reads the published 0.1.0 schema-1 lineage. Its payload still goes
+  # through the same fingerprint and reconstructed-state checks.
+  if (identical(lineage, current) ||
+      (identical(current$version, "0.1.1") && identical(lineage, previous_release))) {
     return(invisible("current"))
   }
 
@@ -239,15 +244,58 @@
   stop(sprintf("Invalid logical state payload: %s", message), call. = FALSE)
 }
 
-.serialization_object_fingerprint = function(value) {
+.serialization_map_text = function(value, convert) {
+  value_attributes = attributes(value)
+  if (is.character(value)) {
+    value = convert(value)
+  } else if (is.list(value) && !is.object(value)) {
+    value = lapply(value, .serialization_map_text, convert)
+  }
+  if (!is.null(value_attributes)) {
+    names(value_attributes) = convert(names(value_attributes))
+    attributes(value) = lapply(value_attributes, .serialization_map_text, convert)
+  }
+  value
+}
+
+.serialization_body_fingerprint = function(value) {
   bytes = serialize(value, NULL, version = 3L)
-  path = tempfile("tabloToR-fingerprint-")
-  connection = file(path, open = "wb")
-  writeBin(bytes, connection)
-  close(connection)
-  fingerprint = unname(tools::md5sum(path))
-  unlink(path)
-  fingerprint
+  # The XDR header includes the writer's R version and native encoding.
+  # Fingerprint the object representation after the version-3 header.
+  .serialization_raw_fingerprint(.serialization_xdr_body(bytes))
+}
+
+.serialization_object_fingerprint = function(value) {
+  .serialization_body_fingerprint(.serialization_map_text(value, enc2utf8))
+}
+
+.serialization_unmark_utf8 = function(value) {
+  translated = Encoding(value) == "UTF-8"
+  if (any(translated)) Encoding(value)[translated] = "unknown"
+  value
+}
+
+.serialization_xdr_body = function(bytes) {
+  encoding_size = readBin(bytes[15L:18L], "integer", n = 1L, endian = "big")
+  bytes[-seq_len(18L + encoding_size)]
+}
+
+.serialization_legacy_object_fingerprint = function(value, writer) {
+  bytes = serialize(value, NULL, version = 3L)
+  if (identical(writer$version, 3L)) {
+    version_code = function(version) {
+      parts = as.integer(strsplit(version, ".", fixed = TRUE)[[1L]])
+      length(parts) = 3L
+      parts[is.na(parts)] = 0L
+      as.integer(sum(parts * c(65536, 256, 1)))
+    }
+    encoding = charToRaw(writer$native_encoding)
+    header = writeBin(c(3L, version_code(writer$writer_version),
+                        version_code(writer$min_reader_version),
+                        length(encoding)), raw(), endian = "big")
+    bytes = c(charToRaw("X\n"), header, encoding, .serialization_xdr_body(bytes))
+  }
+  .serialization_raw_fingerprint(bytes)
 }
 
 .serialization_predecessor_data = function() {
@@ -494,7 +542,7 @@
 
 .serialization_model_shocks = function(model) {
   explicit = model$explicitShocks
-  if (is.list(explicit) && length(explicit$labels)) {
+  if (length(explicit)) {
     return(sparse_normalize_shocks(explicit))
   }
   if (identical(model$loadedEngine, "sparse") &&
@@ -507,7 +555,8 @@
       values = as.numeric(resolved$values)
     ))
   }
-  sparse_normalize_shocks(model$shocks)
+  shocks = model$shocks
+  sparse_normalize_shocks(if (length(shocks)) shocks else NULL)
 }
 
 .serialization_atomic_save_rds = function(object, file,
@@ -550,9 +599,8 @@
       call. = FALSE
     )
   }
-  # R's serialization header records the writer version. Re-save the exact
-  # allowlisted predecessor source with this runtime's fingerprints after its
-  # immutable content has been checked; read-time lineage checks stay strict.
+  # Re-save the exact allowlisted predecessor source using portable fingerprints
+  # after checking its immutable content.
   if (.serialization_is_exact_predecessor_source(source, "predecessor")) {
     source$tablo_fingerprint =
       .serialization_object_fingerprint(source$tablo_source)
@@ -588,7 +636,7 @@
 }
 
 .validate_logical_state_payload = function(
-    payload, max_bytes = .serialization_max_bytes()) {
+    payload, max_bytes = .serialization_max_bytes(), writer = NULL) {
   if (!is.numeric(max_bytes) || length(max_bytes) != 1L ||
       is.na(max_bytes) || !is.finite(max_bytes) || max_bytes <= 0) {
     .serialization_stop("maximum byte limit must be one positive number")
@@ -658,6 +706,35 @@
   }
   tablo_fingerprint = .serialization_object_fingerprint(source$tablo_source)
   data_fingerprint = .serialization_object_fingerprint(source$loaded_data)
+  if (identical(lineage, "current") &&
+      identical(source$tablo_fingerprint, tablo_fingerprint) &&
+      !identical(source$data_fingerprint, data_fingerprint)) {
+    # Version-1 checkpoints written before text normalization fingerprinted
+    # the XDR body with the string encodings used by their original runtime.
+    data_fingerprint = .serialization_body_fingerprint(source$loaded_data)
+    if (!identical(source$data_fingerprint, data_fingerprint) &&
+        identical(writer$native_encoding, "UTF-8") &&
+        !isTRUE(l10n_info()[["UTF-8"]])) {
+      # readRDS() marks translated native strings as UTF-8. Recover the
+      # older digest when validating that exact byte representation.
+      native_data = .serialization_map_text(
+        source$loaded_data, .serialization_unmark_utf8
+      )
+      data_fingerprint = .serialization_body_fingerprint(native_data)
+    }
+  }
+  if (identical(lineage, "current") && !is.null(writer) &&
+      !identical(source$tablo_fingerprint, tablo_fingerprint)) {
+    legacy_fingerprint = .serialization_legacy_object_fingerprint(
+      source$tablo_source, writer
+    )
+    if (identical(source$tablo_fingerprint, legacy_fingerprint)) {
+      tablo_fingerprint = legacy_fingerprint
+      data_fingerprint = .serialization_legacy_object_fingerprint(
+        source$loaded_data, writer
+      )
+    }
+  }
   if (!.serialization_source_fingerprints_match(
     source, lineage, tablo_fingerprint, data_fingerprint
   )) {
@@ -791,6 +868,16 @@
   invisible(TRUE)
 }
 
+.serialization_has_accepted_levels = function(payload, variable_names) {
+  if (length(payload$accepted$solution) ||
+      isTRUE(payload$diagnostics$accepted_numerical_state)) return(TRUE)
+  # Closure and shock changes can clear the solution or diagnostics while
+  # retaining the numerical levels. An untouched variable has NA storage.
+  any(vapply(payload$levels[variable_names], function(value) {
+    is.double(value) && any(is.finite(value))
+  }, logical(1)))
+}
+
 .validate_reconstructed_logical_state = function(payload, restored) {
   rebuilt_levels = if (identical(payload$engine, "sparse")) {
     sparse_state_data(restored$sparseState)
@@ -819,61 +906,91 @@
     )
   } else character()
   reconstructed_numeric_fields = if (
-    length(payload[["accepted"]][["solution"]])
+    .serialization_has_accepted_levels(payload, available_variables)
   ) {
-    fields = available_variables
-    post_simulation_retained = isTRUE(
-      payload[["diagnostics"]][["post_simulation_retained"]]
-    )
-    if (identical(payload[["engine"]], "legacy") ||
-        post_simulation_retained) {
-      fields = c(fields, reconstructed_update_fields)
-    } else {
-      numeric_update_fields = reconstructed_update_fields[vapply(
-        reconstructed_update_fields,
-        function(field) {
-          field %in% names(payload[["levels"]]) &&
-            is.double(payload[["levels"]][[field]])
-        },
-        logical(1)
-      )]
-      fields = c(fields, numeric_update_fields)
-    }
-    unique(fields)
+    # A formula target can keep integer storage after solving. Mapping
+    # storage follows the reconstructed declaration and assignments.
+    numeric_updates = Filter(function(update) {
+      is.null(update$mapping) && is.double(payload$levels[[update$target$name]])
+    }, reconstructed_updates)
+    unique(c(available_variables, vapply(numeric_updates, function(update) {
+      update$target$name
+    }, "")))
   } else character()
   rebuilt_levels = .serialization_promote_reconstructed_fields(
     rebuilt_levels, reconstructed_numeric_fields
   )
+  post_fields = intersect(names(payload$levels), restored$sparseSpec$post_fields)
+  saved_levels = payload$levels[setdiff(names(payload$levels), post_fields)]
   if (identical(payload$engine, "sparse")) {
     .serialization_validate_structure(
-      payload$levels, rebuilt_levels, "levels"
+      saved_levels, rebuilt_levels, "levels"
     )
   } else {
-    if (!identical(names(payload$levels), names(rebuilt_levels))) {
+    if (!identical(names(saved_levels), names(rebuilt_levels))) {
       .serialization_stop(
         "levels fields do not match the reconstructed model"
       )
     }
-    updates = c(
-      restored$sparseSpec$simulation_updates,
-      restored$sparseSpec$formula_initialization_updates
-    )
-    update_fields = if (length(updates)) {
-      vapply(
-        updates,
-        function(update) as.character(update$target$name)[1L],
-        character(1)
-      )
-    } else character()
     dimension_dropping_fields = unique(c(
       available_variables, reconstructed_update_fields
     ))
     for (field in names(rebuilt_levels)) {
       .serialization_validate_structure(
-        payload$levels[[field]], rebuilt_levels[[field]],
+        saved_levels[[field]], rebuilt_levels[[field]],
         paste0("levels$", field),
         allow_dimension_drop = field %in% dimension_dropping_fields
       )
+    }
+  }
+  if (length(post_fields)) {
+    if (!setequal(post_fields, restored$sparseSpec$post_fields)) {
+      .serialization_stop(
+        "PostSim levels fields do not match the reconstructed model"
+      )
+    }
+    validate_postsim = function(template) {
+      for (field in post_fields) {
+        .serialization_validate_structure(
+          payload$levels[[field]], template[[field]], paste0("levels$", field)
+        )
+      }
+    }
+    spec = restored$sparseSpec
+    # Report dimensions can depend on the final numerical levels.
+    final_error = tryCatch({
+      post_levels = if (identical(payload$engine, "sparse")) {
+        state = sparse_make_state(saved_levels)
+        .sparse_run_postsim(state, restored$sparseIndex, spec,
+                            check_assertions = FALSE)
+        sparse_state_data(state)
+      } else {
+        saved_levels[["/"]] = .tablo_divide
+        restored$generateUpdates(saved_levels, phase = "postsim",
+                                  check_assertions = FALSE)
+      }
+      validate_postsim(post_levels)
+      NULL
+    }, error = identity)
+    if (!is.null(final_error)) {
+      # Earlier version-1 checkpoints allocated report fields at load time.
+      spec$post_actions = Filter(function(action) {
+        action$class %in% c("set", "coefficient", "mapping", "read")
+      }, spec$post_actions)
+      spec$post_mappings = list()
+      tryCatch({
+        state = sparse_make_state(rebuilt_levels)
+        .sparse_run_postsim(state, restored$sparseIndex, spec)
+        validate_postsim(.serialization_promote_reconstructed_fields(
+          sparse_state_data(state), reconstructed_numeric_fields
+        ))
+      }, error = function(error) {
+        message = conditionMessage(final_error)
+        if (startsWith(message, "Invalid logical state payload:")) {
+          stop(final_error)
+        }
+        .serialization_stop(sprintf("PostSim reconstruction failed: %s", message))
+      })
     }
   }
   if (any(!payload$closure %in% available_variables)) {
@@ -1028,8 +1145,103 @@
   invisible(payload)
 }
 
-.restore_logical_state_payload = function(payload) {
-  .validate_logical_state_payload(payload)
+.serialization_reconcile_set_labels = function(payload, restored) {
+  rebuilt = if (identical(payload$engine, "sparse")) {
+    sparse_state_data(restored$sparseState)
+  } else restored$data
+  renames = list()
+  for (set in restored$sparseSpec$ordinary_sets) {
+    old = payload$levels[[set]]
+    current = rebuilt[[set]]
+    if (is.character(old) && is.character(current) && !identical(old, current) &&
+        identical(tolower(old), current)) {
+      renames[[set]] = setNames(current, old)
+    }
+  }
+  if (!length(renames)) return(payload)
+
+  replace_labels = function(labels, set) {
+    replacement = renames[[set]]
+    if (!is.null(replacement) && length(labels)) {
+      selected = labels %in% names(replacement)
+      labels[selected] = replacement[labels[selected]]
+    }
+    labels
+  }
+  normalize_label_names = function(value) {
+    if (!is.null(names(value))) names(value) = tolower(names(value))
+    value
+  }
+  reconcile_fields = function(fields) {
+    for (field in names(fields)) {
+      if (field %in% names(renames) && identical(fields[[field]], payload$levels[[field]])) {
+        fields[[field]] = rebuilt[[field]]
+        next
+      }
+      value = fields[[field]]
+      axes = dimnames(value)
+      axis_sets = names(axes)
+      if (length(axis_sets)) {
+        for (axis in which(axis_sets %in% names(renames))) {
+          axes[axis] = list(replace_labels(axes[[axis]], axis_sets[[axis]]))
+        }
+        dimnames(value) = axes
+      } else if (is.null(dim(value)) && !is.null(names(value))) {
+        template_sets = names(dimnames(rebuilt[[field]]))
+        if (length(template_sets) == 1L) {
+          names(value) = replace_labels(names(value), template_sets[[1L]])
+        }
+      }
+      fields[field] = list(value)
+    }
+    for (field in intersect(c("variables", "equations"), names(fields))) {
+      fields[[field]] = tolower(fields[[field]])
+    }
+    for (field in intersect(c("variableNumbers", "equationNumbers"), names(fields))) {
+      fields[[field]] = normalize_label_names(fields[[field]])
+    }
+    fields
+  }
+  accepted = payload$accepted
+  accepted$data = reconcile_fields(accepted$data)
+  accepted$compact_output = reconcile_fields(accepted$compact_output)
+  accepted$solution = normalize_label_names(accepted$solution)
+  if ("solution" %in% names(accepted$compact_output)) {
+    accepted$compact_output$solution = normalize_label_names(accepted$compact_output$solution)
+  }
+  payload$accepted = accepted
+  payload$levels = reconcile_fields(payload$levels)
+  payload$shocks$labels = tolower(payload$shocks$labels)
+  payload$shocks$values = normalize_label_names(payload$shocks$values)
+  payload
+}
+
+.serialization_drop_legacy_loop_bindings = function(payload, restored) {
+  unexpected = setdiff(names(payload$levels),
+                       c(names(restored$data), restored$sparseSpec$post_fields))
+  if (!length(unexpected)) return(payload)
+
+  # Older legacy updates used within() around generated loops. Their final
+  # iterator bindings could leak into both the levels and public data.
+  domains = unlist(lapply(restored$sparseSpec$updates, `[[`, "domains"),
+                   recursive = FALSE)
+  for (domain in domains) {
+    name = domain$index
+    if (!name %in% unexpected) next
+    value = payload$levels[[name]]
+    members = restored$data[[domain$set]]
+    if (!is.character(value) || length(value) != 1L || is.na(value) ||
+        !is.null(attributes(value)) || !is.character(members) ||
+        !length(members) || !identical(value, payload$accepted$data[[name]]) ||
+        !identical(tolower(value), tolower(members[[length(members)]]))) next
+    payload$levels[name] = NULL
+    payload$accepted$data[name] = NULL
+  }
+  payload
+}
+
+.restore_logical_state_payload = function(payload, writer = NULL) {
+  .validate_logical_state_payload(payload, writer = writer)
   lineage = .serialization_validate_package_lineage(
     payload$package_lineage
   )
@@ -1057,9 +1269,31 @@
       "source reconstruction failed: %s", conditionMessage(error)
     ))
   })
+  payload = .serialization_reconcile_set_labels(payload, restored)
+  if (identical(payload$engine, "legacy") &&
+      identical(payload$package_lineage$version, "0.1.0")) {
+    payload = .serialization_drop_legacy_loop_bindings(payload, restored)
+  }
   .validate_reconstructed_logical_state(payload, restored)
 
-  restored$sourceData = payload$source
+  accepted_simulation = .serialization_has_accepted_levels(
+    payload, restored$sparseSpec$variable_names
+  )
+  if (!accepted_simulation && length(restored$sparseSpec$assertions)) {
+    initial_levels = if (identical(payload$engine, "sparse")) {
+      sparse_state_data(restored$sparseState)
+    } else restored$data
+    changed_coefficients = .tablo_updated_coefficients(restored$sparseSpec)
+    accepted_simulation = any(vapply(changed_coefficients, function(name) {
+      !identical(as.numeric(payload$levels[[name]]),
+                 as.numeric(initial_levels[[name]]))
+    }, logical(1)))
+  }
+  if (identical(lineage, "predecessor")) {
+    restored$sourceData = payload$source
+  } else {
+    restored$sourceData$name = payload$source$name
+  }
   if (identical(payload$engine, "sparse")) {
     restored$sparseState = sparse_make_state(payload$levels)
     restored$data = payload$accepted$data
@@ -1070,9 +1304,10 @@
     }
     restored$data = rebuilt_data
   }
+  restored$sparseState$.accepted_simulation = accepted_simulation
   restored$solution = payload$accepted$solution
   restored$compactOutput = payload$accepted$compact_output
-  restored$explicitShocks = payload$shocks
+  restored$explicitShocks = if (length(payload$shocks$labels)) payload$shocks else list()
   restored$shocks = setNames(
     payload$shocks$values, payload$shocks$labels
   )

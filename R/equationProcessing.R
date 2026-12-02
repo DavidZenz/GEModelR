@@ -1,37 +1,51 @@
 getVarCoef = function(expr,
                       sets = list(),
-                      coefficient = 1) {
+                      coefficient = 1,
+                      guards = list()) {
   toRet = list()
   if (length(expr) == 1) {
+    if (is.numeric(expr) && isTRUE(expr == 0)) return(toRet)
     toRet[[length(toRet) + 1]] = list(variable = expr,
                                       sets = sets,
-                                      coefficient = coefficient)
+                                      coefficient = coefficient,
+                                      guards = guards)
   }
   # If the top operator is sum: add to set/index
   else if (expr[[1]] == 'sum') {
     sets[[length(sets) + 1]] = list(index = expr[[2]], set = expr[[3]])
 
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[4]], sets, coefficient = coefficient)
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[4]], sets, coefficient, guards)
 
   } else if (expr[[1]] == '[') {
     toRet[[length(toRet) + 1]] = list(variable = expr,
                                       sets = sets,
-                                      coefficient = coefficient)
+                                      coefficient = coefficient,
+                                      guards = guards)
+  } else if (expr[[1]] == "ifelse") {
+    toRet[[1L]] = getVarCoef(expr[[3L]], sets, coefficient,
+                             c(guards, list(expr[[2L]])))
+    if (length(expr) >= 4L) {
+      toRet[[2L]] = getVarCoef(expr[[4L]], sets, coefficient,
+                               c(guards, list(call("!", expr[[2L]]))))
+    }
   } else if (expr[[1]] == '(') {
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient = coefficient)
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient, guards)
   } else if (expr[[1]] == '+') {
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient = coefficient)
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, coefficient = coefficient)
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient, guards)
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, coefficient, guards)
   } else if (expr[[1]] == '-' & length(expr)==3) {
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient = coefficient)
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, coefficient = call('-',coefficient))
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient, guards)
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, call('-',coefficient), guards)
   } else if (expr[[1]] == '-' & length(expr)==2) {
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient = call('-',coefficient))
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, call('-',coefficient), guards)
   } else if (expr[[1]] == '*') {
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, coefficient = call('*', coefficient, expr[[2]]))
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, call('*', coefficient, expr[[2]]), guards)
+  } else if (expr[[1]] == "/") {
+    toRet[[1L]] = getVarCoef(expr[[2L]], sets,
+                             call("/", coefficient, expr[[3L]]), guards)
   } else if (expr[[1]] == '=') {
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient = coefficient)
-    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, coefficient = call('*', coefficient,-1))
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[2]], sets, coefficient, guards)
+    toRet[[length(toRet) + 1]] = getVarCoef(expr[[3]], sets, call('*', coefficient,-1), guards)
 
   }
   return(toRet)
@@ -58,11 +72,11 @@ generateEquationCoefficients = function(equationStatements) {
   toRet = list()
   for (s in equationStatements) {
     # Get the formula for each variable
-    frm = correctFormula(s$parsed$equation)
+    frm = .tablo_statement_formula(s)
 
     variables = unlistVarCoef(getVarCoef(frm))
 
-    for (v in 1:length(variables)) {
+    for (v in seq_along(variables)) {
       if (length(variables[[v]]$variable) == 1) {
         variables[[v]]$indices = list()
         variables[[v]]$varname = variables[[v]]$variable
@@ -86,6 +100,11 @@ generateEquationCoefficients = function(equationStatements) {
 
     #Loop throuch each variable mentioned in this equation
     for (v in variables) {
+      loops = lapply(c(qualifiers, v$qualifiers), str2lang)
+      index_sets = setNames(
+        lapply(loops, function(q) q[[3L]]),
+        vapply(loops, function(q) as.character(q[[2L]]), "")
+      )
       #Loop through the qualifiers (zeroth is the initial equation)
       expr = sprintf(
         "list(list(equation=%s,variable = %s, expression= %s))",
@@ -107,7 +126,7 @@ generateEquationCoefficients = function(equationStatements) {
             "sprintf('%s[%s]',%s)",
             deparse1(v$varname),
             paste(rep('\"%s\"', length(v$indices)), collapse = ','),
-            paste(unlist(v$indices), collapse = ',')
+            paste(vapply(v$indices, deparse1, ""), collapse = ',')
           ),
           sprintf(
             '"%s[%s]"',
@@ -115,10 +134,14 @@ generateEquationCoefficients = function(equationStatements) {
             paste(rep('\"%s\"', length(v$indices)), collapse = ',')
           )
         ),
-        deparse1(sumToMap(v$coefficient))
+        deparse1(sumToMap(.tablo_with_division(v$coefficient), index_sets))
       )
-      for (qualifier in c(qualifiers, v$qualifiers)) {
-        q = str2lang(qualifier)
+      for (guard in rev(v$guards)) {
+        context = encodeString(paste("Equation", equationName), quote = '"')
+        expr = sprintf("if (.tablo_condition(%s, %s)) %s else list()",
+                       deparse1(sumToMap(.tablo_with_division(guard), index_sets)), context, expr)
+      }
+      for (q in loops) {
         expr = sprintf(
           'unlist(Map(function(%s)%s,%s),recursive=F,use.names=F)',
           deparse1(q[[2]]),

@@ -335,10 +335,10 @@ GEModel = setRefClass(
         source_record$loaded_data = inputData
         source_record$data_fingerprint =
           .serialization_object_fingerprint(inputData)
-        if (engine == "sparse" && length(sparseSpec$compile_errors)) {
+        if (length(sparseSpec$compile_errors)) {
           errors = unique(as.character(sparseSpec$compile_errors))
           stop(sprintf(
-            "Sparse TABLO compilation failed for %s equation(s): %s",
+            "TABLO compilation failed for %s equation(s): %s",
             length(errors), paste(errors, collapse = "; ")
           ), call. = FALSE)
         }
@@ -352,24 +352,22 @@ GEModel = setRefClass(
           stop("TABLO generators are unavailable", call. = FALSE)
         }
         generated_data = generator(inputData)
+        .tablo_check_coefficient_bounds(generated_data, sparseSpec$coefficient_bounds,
+                                        "initialization")
         if (engine == "sparse") {
           generated_data = generateVariables(generated_data)
           sparse_state = sparse_make_state(generated_data)
           sparse_index = sparse_build_index(sparseSpec, generated_data)
           sparse_index = sparse_rebuild_columns(sparse_index, closure)
-          sparse_index = sparse_build_row_layout(
-            sparseSpec, sparse_index, sparse_state
-          )
           sparse_initialize_update_targets(
             sparse_state, sparse_index, sparseSpec,
             updates = sparseSpec$simulation_updates
           )
-          sparse_apply_updates(
-            sparse_state, sparse_index, sparseSpec,
-            updates = sparseSpec$formula_initialization_updates
+          sparse_index = sparse_build_row_layout(
+            sparseSpec, sparse_index, sparse_state
           )
           list(
-            data = generated_data,
+            data = sparse_state_data(sparse_state),
             variable_values = list(),
             change_variables = basicChangeVariables,
             sparse_state = sparse_state,
@@ -399,7 +397,7 @@ GEModel = setRefClass(
         }
       }, error = function(error) {
         if (inherits(error, "GEModelR_validation_error")) stop(error)
-        remediation = if (grepl("Sparse TABLO compilation failed",
+        remediation = if (grepl("TABLO compilation failed",
                                 conditionMessage(error), fixed = TRUE)) {
           list(
             next_method = "loadTablo",
@@ -456,8 +454,8 @@ GEModel = setRefClass(
           }
         )
       }
-      shocks <<- shocks
-      explicitShocks <<- normalized
+      shocks <<- if (is.null(shocks)) numeric() else shocks
+      explicitShocks <<- if (is.null(shocks)) list() else normalized
       .postsimRecord <<- list()
       lastDiagnostics <<- list()
     },
@@ -498,9 +496,6 @@ GEModel = setRefClass(
           )
         }
         idx = sparse_rebuild_columns(sparseIndex, closure)
-        if (!isTRUE(idx$row_layout_ready) && is.environment(sparseState)) {
-          idx = sparse_build_row_layout(sparseSpec, idx, sparseState)
-        }
         idx = sparse_select_simulation_index(
           idx, sparseSpec, sparseState, postsim = postsim
         )
@@ -570,15 +565,15 @@ GEModel = setRefClass(
         stop("Logical-state file is empty or exceeds the configured size limit",
              call. = FALSE)
       }
-      payload = tryCatch(
-        readRDS(file),
+      saved = tryCatch(
+        list(payload = readRDS(file), writer = infoRDS(file)),
         error = function(error) {
           .serialization_stop(sprintf(
             "RDS decoding failed: %s", conditionMessage(error)
           ))
         }
       )
-      restored = .restore_logical_state_payload(payload)
+      restored = .restore_logical_state_payload(saved$payload, saved$writer)
       .install_restored_logical_state(.self, restored)
     },
     generateSolution = function(subShocks){
@@ -797,36 +792,9 @@ GEModel = setRefClass(
       }
 
       .transaction_fault("compilation")
+      data <<- data[setdiff(names(data), sparseSpec$post_fields)]
 
-      # Create a shock variable
-
-      #browser()
-
-      if (!is.null(explicitShocks) && length(explicitShocks$labels)) {
-        shocks <<- legacy_shocks_from_explicit(.self)
-      } else {
-        shockPieces = unname(Map(function(f){
-          toVector(variableValues[[f]],f)
-        }, names(variableValues)))
-        resolvedShocks = if (length(shockPieces)) {
-          do.call(c, shockPieces)
-        } else {
-          setNames(numeric(), character())
-        }
-        keepShocks = !is.na(resolvedShocks)
-        resolvedShocks = setNames(
-          as.numeric(resolvedShocks[keepShocks]), names(resolvedShocks)[keepShocks]
-        )
-        if (!length(resolvedShocks)) {
-          variableLabels = as.character(data$variables)
-          variableNames = tolower(sub("\\[.*$", "", variableLabels))
-          closureLabels = variableLabels[variableNames %in% closure]
-          resolvedShocks = setNames(
-            numeric(length(closureLabels)), closureLabels
-          )
-        }
-        shocks <<- resolvedShocks
-      }
+      shocks <<- legacy_resolve_shocks(.self)
 
       #browser()
 
@@ -842,21 +810,35 @@ GEModel = setRefClass(
 
       #names(subShocks)=names(shocks)
 
+      accepted_simulation = isTRUE(sparseState$.accepted_simulation)
+      if (accepted_simulation) {
+        .check_tablo_assertions(sparseSpec$assertions, data, phase = "initial")
+      }
       solution <<- as.numeric(c())
 
       iterationSolution = list()
 
       appliedShocks = shocks
       appliedShocks[] = 0
+      ordinaryShocks = names(shocks) %in% changeVariables
+
+      extrapolate = length(steps) > 1L
+      weights = .tablo_euler_weights(steps)
+      coefficient_names = .tablo_updated_coefficients(sparseSpec)
+      extrapolate_coefficients = extrapolate && length(coefficient_names) > 0L
 
       # Go through each iteration (subinterval)
       for (it in 1:iter) {
         message(sprintf('Iteration %s/%s', it, iter))
 
-        remainingShocks = sparse_remaining_percent(shocks, appliedShocks)
+        remainingShocks = .remaining_shock_changes(
+          shocks, appliedShocks, ordinaryShocks
+        )
         subShocks = remainingShocks/(iter-it+1)
 
-        appliedShocks = sparse_compound_percent(appliedShocks, subShocks)
+        appliedShocks = .accumulate_shock_changes(
+          appliedShocks, subShocks, ordinaryShocks
+        )
 
         # Within each iteration (subinterval) do steps
 
@@ -864,6 +846,7 @@ GEModel = setRefClass(
         originalData = data
 
         stepSolution = list()
+        coefficient_result = NULL
 
         for(step in 1:length(steps)){
 
@@ -886,19 +869,27 @@ GEModel = setRefClass(
 
           for(currentStep in 1:steps[step]){
 
-            remainingSubShocks = sparse_remaining_percent(subShocks, appliedSubShocks)
+            remainingSubShocks = .remaining_shock_changes(
+              subShocks, appliedSubShocks, ordinaryShocks
+            )
 
             stepShocks = remainingSubShocks/(steps[step]-currentStep+1)
 
-            appliedSubShocks = sparse_compound_percent(appliedSubShocks, stepShocks)
+            appliedSubShocks = .accumulate_shock_changes(
+              appliedSubShocks, stepShocks, ordinaryShocks
+            )
 
 
+            if (accepted_simulation || it != 1L || currentStep != 1L) {
+              data <<- generateUpdates(data, phase = "formula")
+            }
             data <<- equationCoefficientGenerator(data)
             message(sprintf('Step %s/%s', currentStep,steps[step]))
             #browser()
             # Solve the model for this shock
             .transaction_fault("factorization")
             subStepSolution[[currentStep]] = generateSolution(stepShocks)
+            data$equationMatrixList <<- NULL
             .transaction_fault("convergence")
             .transaction_fault("finiteness")
             if (any(!is.finite(subStepSolution[[currentStep]]))) {
@@ -919,7 +910,9 @@ GEModel = setRefClass(
 
             # Update the data
             .transaction_fault("simulation-update")
-            data <<- generateUpdates(data)
+            data <<- generateUpdates(data, phase = "update")
+            .tablo_check_coefficient_bounds(data, sparseSpec$updated_coefficient_bounds,
+                                            "UPDATE")
 
           }
           #browser()
@@ -943,80 +936,28 @@ GEModel = setRefClass(
               call. = FALSE
             )
           }
-          #browser()
-          # If any step <-100 we have to treat it as a change variable (like GEMPACK)
-          # sols = apply(do.call(cbind,subStepSolution)<=-100,MARGIN = 1, any)
-          #
-          # solutionPctChangeVariables=setdiff(solutionPctChangeVariables, names(sols[sols]))
-
-          #stepSolution[[step]][solutionPctChangeVariables] = (exp(rowSums(log(1+do.call(cbind,subStepSolution)[solutionPctChangeVariables,, drop = FALSE]/100)))-1)*100
+          if (extrapolate_coefficients) {
+            coefficient_result = .tablo_add_euler_coefficients(
+              coefficient_result, data[coefficient_names], weights[[step]]
+            )
+          }
         }
 
-        #browser()
-
-        if(length(steps)==1){
-
-          # We only have one set of steps--this is the solution
-          iterationSolution[[it]] = stepSolution[[1]]
-
-        } else if(length(steps)==2) {
-
-          # We have two sets of steps and so we can extrapolate
-          #browser()
-          iterationSolution[[it]] = colSums(t(do.call(cbind,stepSolution)) * (steps[c(1,2)] * c(1,-1))) / (steps[1]-steps[2])
-
-
-
-        } else if(length(steps)==3) {
-
-          # We have three sets of steps and so we can extrapolate and provide accuracy
-          iterationSolution[[it]] = colSums(t(do.call(cbind,stepSolution)) * (steps[c(2,3)] * c(1,-1))) / (steps[2]-steps[3])
-
-        }
-
-        if (any(!is.finite(iterationSolution[[it]]))) {
-          stop(
-            "Legacy extrapolation produced a non-finite candidate solution",
-            call. = FALSE
+        iterationSolution[[it]] = sparse_extrapolate_steps(stepSolution, steps)
+        if (extrapolate) {
+          data <<- legacy_apply_labeled_values(originalData, iterationSolution[[it]])
+          data <<- legacy_apply_labeled_values(
+            data, setNames(subShocks[names(shocks)], names(shocks))
           )
+          .transaction_fault("simulation-update")
+          if (extrapolate_coefficients) {
+            data[coefficient_names] <<- .tablo_finish_euler_coefficients(
+              coefficient_result, originalData[coefficient_names]
+            )
+            .tablo_check_coefficient_bounds(data, sparseSpec$updated_coefficient_bounds,
+                                            "extrapolation")
+          }
         }
-
-        # tictoc::tic()
-        # data <<- equationCoefficientGenerator(data)
-        # tictoc::toc()
-        #
-        # iterationSolution = generateSolution(subShocks)
-        #
-        # if (length(solution)==0) {
-        #   solution <<- c(iterationSolution, shocks)
-        # } else{
-        #
-        #   namesToUse = names(solution)
-        #   intermediateSolution = ifelse(names(c(iterationSolution, shocks)) %in% changeVariables, solution + c(iterationSolution, shocks), ((1 + solution / 100) * (1 + c(iterationSolution, shocks) / 100) - 1) * 100)
-        #   names(intermediateSolution)=namesToUse
-        #   solution<<-intermediateSolution
-        # }
-
-        #browser()
-
-        data <<-originalData
-
-        invisible(NULL)
-        data <<- legacy_apply_labeled_values(
-          data, iterationSolution[[it]]
-        )
-        invisible(NULL)
-
-
-        invisible(NULL)
-        data <<- legacy_apply_labeled_values(
-          data, setNames(subShocks[names(shocks)], names(shocks))
-        )
-        invisible(NULL)
-
-        #browser()
-        .transaction_fault("simulation-update")
-        data <<- generateUpdates(data)
       }
 
       #browser()
@@ -1051,6 +992,8 @@ GEModel = setRefClass(
 
       invisible(NULL)
       data <<- legacy_apply_labeled_values(data, shocks)
+      data <<- generateUpdates(data, phase = "formula")
+      if (postsim) data <<- generateUpdates(data, phase = "postsim")
 
       legacy_details = if (diagnostics_requested) {
         elapsed = proc.time()[[3L]] - solve_started

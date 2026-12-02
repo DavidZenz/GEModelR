@@ -1,4 +1,18 @@
-# GEModelR 0.1.0 (development)
+# GEModelR 0.1.1
+
+- Corrected coefficient update order and per-step PRODUCT linearization.
+  Replacing a shock clears omitted components in subsequent updates and reports.
+- Improved TABLO assignment validation, mapping and index handling, ordered
+  initialization, partial HAR reads, and scoped division settings.
+- Fixed PostSim report coordinates and restored compatibility with checkpoints
+  created by GEModelR 0.1.0. Legacy models can save a checkpoint before shocks
+  are supplied.
+- Added regression coverage for vectorized sparse, scalar sparse, and legacy
+  solver paths. Updated the Matrix source archives tested on current Linux R.
+- Corrected the declared R minimum to 4.0.0. The parser in 0.1.0 already uses
+  `deparse1()`, which requires R 4.0.0.
+
+# GEModelR 0.1.0 initial candidate notes
 
 ## Initial public-validation candidate
 

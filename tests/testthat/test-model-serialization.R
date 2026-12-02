@@ -20,10 +20,139 @@ test_that("saveState writes exact current GEModelR package lineage", {
     payload$package_lineage,
     list(
       name = "GEModelR",
-      version = "0.1.0",
+      version = as.character(packageVersion("GEModelR")),
       source_fingerprint = unname(registry$`Source-Fingerprint`)
     )
   )
+})
+
+test_that("0.1.0 GEModelR checkpoints restore and re-save with the patch release lineage", {
+  model = make_three_region_model("sparse")
+  set_three_region_shocks(model, "preferred", c(1, 2, -1))
+  solve_three_region_once(model)
+  saved = withr::local_tempfile()
+  upgraded = withr::local_tempfile()
+  model$saveState(saved)
+  payload = readRDS(saved)
+  expect_identical(payload$package_lineage$version, "0.1.1")
+  payload$package_lineage$version = "0.1.0"
+  saveRDS(payload, saved, version = 3L)
+
+  restored = GEModel$new()
+  restored$loadState(saved)
+  expect_identical(restored$solution, model$solution)
+  restored$saveState(upgraded)
+  expect_identical(readRDS(upgraded)$package_lineage$version, "0.1.1")
+
+  payload$package_lineage$source_fingerprint = paste(rep("0", 32L), collapse = "")
+  saveRDS(payload, saved, version = 3L)
+  expect_error(restored$loadState(saved), "package lineage is not allowlisted")
+  expect_identical(restored$solution, model$solution)
+})
+
+test_that("legacy data can be checkpointed before shocks are supplied", {
+  model = make_three_region_model("legacy")
+  saved = withr::local_tempfile()
+  model$saveState(saved)
+  expect_length(readRDS(saved)$shocks$values, 0)
+  restored = GEModel$new()
+  restored$loadState(saved)
+  expect_identical(restored$loadedEngine, "legacy")
+  expect_identical(restored$data$stock, model$data$stock)
+})
+
+test_that("legacy 0.1.0 checkpoints discard only verified transient loop bindings", {
+  tablo = withr::local_tempfile(fileext = ".tab")
+  writeLines(c(
+    "SET zone (west,east);", "COEFFICIENT (all,r,zone) stock(r);",
+    'READ stock FROM FILE basedata HEADER "STOK";',
+    "VARIABLE (change)(all,r,zone) a(r);",
+    "VARIABLE (change)(all,r,zone) x(r);",
+    "EQUATION movement (all,r,zone) x(r) = a(r);",
+    "UPDATE (change)(all,r,zone) stock(r) = a(r);"
+  ), tablo, useBytes = TRUE)
+  model = GEModel$new()
+  model$loadTablo(tablo)
+  model$setClosure("a")
+  model$loadData(list(basedata = list(stok = c(10, 20))), engine = "legacy")
+  model$setShocks(c('a["west"]' = 3))
+  suppressMessages(model$solveModel(iter = 1L, steps = 1L, engine = "legacy"))
+  saved = withr::local_tempfile()
+  model$saveState(saved)
+  payload = readRDS(saved)
+  expect_false("r" %in% names(payload$levels))
+  payload$package_lineage$version = "0.1.0"
+  payload$levels$r = "east"
+  payload$accepted$data$r = "east"
+  saveRDS(payload, saved, version = 3L)
+
+  restored = GEModel$new()
+  restored$loadState(saved)
+  expect_identical(restored$data$stock, model$data$stock)
+  expect_false("r" %in% names(restored$data))
+
+  invalid = payload
+  invalid$levels$r = "west"
+  invalid$accepted$data$r = "west"
+  saveRDS(invalid, saved, version = 3L)
+  expect_error(restored$loadState(saved), "levels fields do not match")
+  expect_identical(restored$data$stock, model$data$stock)
+
+  payload$package_lineage$version = "0.1.1"
+  saveRDS(payload, saved, version = 3L)
+  expect_error(restored$loadState(saved), "levels fields do not match")
+})
+
+test_that("source fingerprints canonicalize text in values and array labels", {
+  utf8 = enc2utf8("caf\u00e9")
+  latin1 = iconv(utf8, from = "UTF-8", to = "latin1")
+  source = function(label) {
+    list(values = array(1, 1L, list(region = label)),
+         note = setNames(label, label))
+  }
+  expect_identical(Encoding(utf8), "UTF-8")
+  expect_identical(Encoding(latin1), "latin1")
+  expect_identical(.serialization_object_fingerprint(source(utf8)),
+                   .serialization_object_fingerprint(source(latin1)))
+  expect_false(identical(.serialization_object_fingerprint(source(utf8)),
+                         .serialization_object_fingerprint(source("cafe"))))
+})
+
+test_that("schema-1 checkpoints restore across writer versions", {
+  # Patch only the writer version in an uncompressed XDR header to exercise
+  # both fingerprint formats without depending on a second R installation.
+  writer_bytes = writeBin(as.integer(4L * 65536L + 5L * 256L + 1L),
+                          raw(), endian = "big")
+  other_writer = function(value) {
+    bytes = serialize(value, NULL, version = 3L)
+    bytes[7L:10L] = writer_bytes
+    bytes
+  }
+  original_file = withr::local_tempfile()
+  load_file = withr::local_tempfile()
+  resave_file = withr::local_tempfile()
+  model = make_three_region_model("sparse")
+  model$saveState(original_file)
+  current = readRDS(original_file)
+  old = current
+  old$source$tablo_fingerprint =
+    .serialization_raw_fingerprint(other_writer(old$source$tablo_source))
+  old$source$data_fingerprint =
+    .serialization_raw_fingerprint(other_writer(old$source$loaded_data))
+
+  for (payload in list(current, old)) {
+    writeBin(other_writer(payload), load_file)
+    expect_identical(infoRDS(load_file)$writer_version, "4.5.1")
+    restored = GEModel$new()
+    restored$loadState(load_file)
+    expect_identical(restored$sourceData, current$source)
+    restored$saveState(resave_file)
+    expect_identical(readRDS(resave_file)$source, current$source)
+  }
+
+  old$source$loaded_data$basedata$stock[1L] = -99
+  writeBin(other_writer(old), load_file)
+  expect_error(GEModel$new()$loadState(load_file), "loaded source data fingerprint mismatch")
 })
 
 test_that("failed state replacement preserves the previous checkpoint", {

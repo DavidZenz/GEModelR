@@ -8,7 +8,8 @@ processTablo = function(tablo) {
 
   generator = generateSkeleton(Filter(
     function(f)
-      f$class %in% c('set', 'coefficient', 'read', 'formula'),
+      f$class %in% c('set', 'coefficient', 'mapping', 'read', 'formula', 'assertion') &&
+        !isTRUE(f$postsim),
     statements
   ))
 
@@ -26,7 +27,11 @@ processTablo = function(tablo) {
   geq = generateEquationLevels(Filter(function(f)
     f$class == 'equation', statements))
   gup = generateUpdates(Filter(function(f)
-    f$class %in% c('update','formula'), statements))
+    f$class %in% c("formula", "assertion") ||
+      (f$class == "update" && !isTRUE(f$postsim)) ||
+      (f$class == "read" && isTRUE(f$step_reload)) ||
+      (isTRUE(f$postsim) &&
+       f$class %in% c("set", "coefficient", "mapping", "read")), statements))
 
   return(
     list(
@@ -43,9 +48,7 @@ processTablo = function(tablo) {
           }
         },
         Filter(
-          function(f)
-            #!'(change)' %in% f$parsed$element,
-            any(grepl('change',f$parsed$elements)),
+          function(f) "change" %in% .tablo_qualifiers(f),
           Filter(function(f)
             f$class == 'variable', statements)
         )

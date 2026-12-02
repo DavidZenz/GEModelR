@@ -56,7 +56,7 @@ test_that("historical registry freezes evidence and numerical source", {
   expect_true(all(source$`Identity-Mode` == "exact-map-v1"))
   expect_identical(
     registry$Region[registry$`Record-Id` == "gemodel-warning-region"],
-    "lines-615-615"
+    "lines-613-613"
   )
   expect_identical(
     readLines(file.path(tool$identity_repository_root(), "R", "GEModel.R"),

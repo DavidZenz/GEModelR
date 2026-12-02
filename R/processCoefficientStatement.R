@@ -1,3 +1,38 @@
+.tablo_coefficient_bounds = function(qualifiers, name) {
+  pattern = "^(ge\\b|gt\\b|le\\b|lt\\b|>=|<=|>|<)\\s*(.*)$"
+  matches = regmatches(qualifiers, regexec(pattern, qualifiers, perl = TRUE))
+  lapply(Filter(length, matches), function(match) {
+    limit = suppressWarnings(as.numeric(match[[3L]]))
+    if (!is.finite(limit)) {
+      stop(sprintf("Invalid TABLO range qualifier for coefficient %s: %s",
+                   name, match[[1L]]), call. = FALSE)
+    }
+    operator = switch(match[[2L]], ">=" = "ge", ">" = "gt", "<=" = "le",
+                      "<" = "lt", match[[2L]])
+    list(operator = operator, limit = limit)
+  })
+}
+
+.tablo_check_coefficient_bounds = function(data, bounds, phase) {
+  for (name in names(bounds)) {
+    value = data[[name]]
+    if (!is.numeric(value)) next
+    for (bound in bounds[[name]]) {
+      limit = bound$limit
+      violations = switch(bound$operator, ge = value < limit, gt = value <= limit,
+                          le = value > limit, lt = value >= limit)
+      first = match(TRUE, violations, nomatch = 0L)
+      if (first) {
+        warning(sprintf(
+          "TABLO coefficient %s is out of range after %s: value %s violates (%s %s)",
+          name, phase, format(value[[first]]), toupper(bound$operator), format(limit)
+        ), call. = FALSE)
+      }
+    }
+  }
+  invisible(NULL)
+}
+
 processCoefficientStatement = function(s) {
   dimensions = s$parsed$elements[grep('\\(all,', s$parsed$elements)]
   if (length(dimensions) == 0) {

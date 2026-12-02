@@ -890,3 +890,88 @@ test_that("only the explicitly authorized GitHub repository is a name reservatio
   expect_error(tool$name_check_evaluate_fixture("GEModelR", fixture,
     authorized_repository = "DavidZenz/GEModelR"), "NAME_EXACT_COLLISION")
 })
+
+test_that("a patch release can reuse its verified public R-universe registration", {
+  tool = nameCheckTool()
+  repository = "DavidZenz/GEModelR"
+  commit = strrep("a", 40L)
+  fixture = tool$name_check_test_fixture()
+  canonical = '{"Package":"GEModelR","_user":"davidzenz","_uuid":25434431}'
+  search = function(results) charToRaw(paste0(
+    '{"results":[', paste(results, collapse = ","), '],',
+    '"query":{"_nocasepkg":"gemodelr"},"skip":0,"limit":100,"total":',
+    length(results), '}'
+  ))
+  fixture[[5L]]$query =
+    "https://r-universe.dev/api/search?q=package%3AGEModelR&limit=100&skip=0"
+  fixture[[5L]]$raw = search(canonical)
+  fixture[[6L]]$raw = charToRaw(paste0(
+    '{"total_count":1,"incomplete_results":false,',
+    '"items":[{"full_name":"DavidZenz/GEModelR"}]}'
+  ))
+  package = paste0(
+    '{"Package":"GEModelR","Version":"0.1.0","_user":"davidzenz",',
+    '"_owner":"davidzenz","_registered":true,',
+    '"_upstream":"https://github.com/DavidZenz/GEModelR","_commit":{"id":"', commit, '"}}'
+  )
+  proof = list(
+    package = charToRaw(package),
+    repository = charToRaw(paste0(
+      '{"full_name":"DavidZenz/GEModelR","owner":{"login":"DavidZenz","id":25434431},',
+      '"private":false,"default_branch":"main"}'
+    )),
+    branch = charToRaw(paste0(
+      '{"ref":"refs/heads/main","object":{"type":"commit","sha":"', commit, '"}}'
+    ))
+  )
+  check = function(sources = fixture, evidence = proof, version = "0.1.1",
+                   kind = "release") {
+    tool$name_check_evaluate_fixture("GEModelR", sources, check_kind = kind,
+      authorized_repository = repository, patch_version = version,
+      patch_evidence = evidence)
+  }
+  result = check()
+  expect_identical(result$overall_result, "NAME_AVAILABLE_WITH_VERIFIED_PATCH_REGISTRATION")
+  expect_identical(result$sources$result, c(rep("pass", 4L), "existing", "reserved"))
+  path = tempfile(fileext = ".md")
+  on.exit(unlink(path), add = TRUE)
+  tool$name_check_write_report(result, path)
+  verify = function(version = "0.1.1", repo = repository) {
+    tool$name_check_verify_report(path, require_review = FALSE,
+      authorized_repository = repo, patch_version = version)
+  }
+  expect_true(verify())
+  expect_error(verify(NULL), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(verify("0.1.2"), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(verify(repo = "Other/GEModelR"), "NAME_REPORT_RESERVATION_UNAUTHORIZED")
+  result$patch_registration$search = c(fixture[[5L]]$raw, charToRaw(" "))
+  tool$name_check_write_report(result, path)
+  expect_error(verify(), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(check(version = "0.2.0"), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(check(version = "0.1.2"), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(check(kind = "initial"), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(check(evidence = NULL), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(tool$name_check_evaluate_fixture("GEModelR", fixture,
+    check_kind = "release", authorized_repository = repository), "NAME_EXACT_COLLISION")
+
+  other = sub("davidzenz", "other", canonical, fixed = TRUE)
+  sources = fixture
+  sources[[5L]]$raw = search(other)
+  expect_error(check(sources), "NAME_PATCH_REGISTRATION_INVALID")
+  sources[[5L]]$raw = search(c(canonical, other))
+  expect_error(check(sources), "NAME_PATCH_REGISTRATION_INVALID")
+  sources = fixture
+  sources[[1L]]$raw = charToRaw("Package: GEModelR\nVersion: 1.0.0\n")
+  expect_error(check(sources), "NAME_EXACT_COLLISION")
+  sources = fixture
+  sources[[6L]]$raw = charToRaw(
+    '{"total_count":2,"incomplete_results":false,"items":[{"full_name":"DavidZenz/GEModelR"},{"full_name":"Other/GEModelR"}]}'
+  )
+  expect_error(check(sources), "NAME_EXACT_COLLISION|NAME_PATCH_REGISTRATION_INVALID")
+  for (case in list(c("true", "false"), c("/DavidZenz/GEModelR", "/Other/GEModelR"),
+                   c(commit, strrep("b", 40L)))) {
+    invalid = proof
+    invalid$package = charToRaw(sub(case[[1L]], case[[2L]], package, fixed = TRUE))
+    expect_error(check(evidence = invalid), "NAME_PATCH_REGISTRATION_INVALID")
+  }
+})

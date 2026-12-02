@@ -53,12 +53,16 @@ readFirstWord = function(statement){
     firstWord = "set"
   } else if(grepl("^subset",statement, ignore.case = TRUE)){
     firstWord = "subset"
+  } else if(grepl("^mapping\\b", statement, ignore.case = TRUE)){
+    firstWord = "mapping"
   } else if(grepl("^coefficient",statement, ignore.case = TRUE)){
     firstWord = "coefficient"
   } else if(grepl("^update",statement, ignore.case = TRUE)){
     firstWord = "update"
   } else if(grepl("^formula",statement, ignore.case = TRUE)){
     firstWord = "formula"
+  } else if(grepl("^postsim\\b", statement, ignore.case = TRUE)){
+    firstWord = "postsim"
   } else if(grepl("^zerodivide",statement, ignore.case = TRUE)){
     firstWord = "zerodivide"
   } else {
@@ -78,150 +82,90 @@ readEquationName = function(statement){
 
   return(list(firstWord = firstWord, rest = trimws(substr(statement,attributes(findName)$match.length+1,nchar(statement)))))
 }
-cleanLine = function(line) {
-  inComment = F
-  lineClean = ''
-  comment = ''
-  for (i in 1:nchar(line)) {
-    if (substr(line, i, i) == '#') {
-      inComment = !inComment
-      #      comment = paste(comment, substr(line, i, i), sep = '')
-    } else if (!inComment) {
-      if (!(substr(line, i, i) == ' ' &
-            substr(lineClean, nchar(lineClean), nchar(lineClean)) == ' ')) {
-        lineClean = paste(lineClean, substr(line, i, i), sep = '')
-      }
-    } else {
-      comment = paste(comment, substr(line, i, i), sep = '')
-    }
+fileToStatements = function(fileName) {
+  source = tolower(readChar(fileName, file.info(fileName)$size))
+  source = chartr("\r\n\t", "   ", source)
+  marks = gregexpr("!\\[\\[!|!\\]\\]!|[!#;'\"\\\\]", source, perl = TRUE)[[1L]]
+  ends = marks + attr(marks, "match.length") - 1L
+  tokens = substring(source, marks, ends)
+
+  statements = list()
+  parts = labels = character()
+  start = 1L
+  quoted = ""
+  escaped_position = 0L
+  in_label = in_comment = FALSE
+  strong_depth = 0L
+
+  append_part = function(end) {
+    part = substr(source, start, end)
+    if (in_label) labels <<- c(labels, part) else parts <<- c(parts, part)
   }
-
-  comment = trimws(comment)
-  lineClean = trimws(lineClean)
-  lineClean=gsub('\\[','(',lineClean)
-  lineClean=gsub('\\]',')',lineClean)
-  lineClean=gsub('\\{','(',lineClean)
-  lineClean=gsub('\\}',')',lineClean)
-  lineClean=gsub('\\bif\\b','IF',lineClean)
-  return(list(
-    comment = comment,
-    statement = lineClean
-  ))
-}
-
-
-# Take a file name, read the file, remove comments and return a vector of tablo lines
-fileToLines = function(fileName) {
-  #browser()
-  file = tolower(readChar(fileName, file.info(fileName)$size))
-
-
-  beginStrongComment = gregexpr("!\\[\\[!", file, )[[1]]
-  endStrongComment = gregexpr("!\\]\\]!", file, )[[1]]
-  if (beginStrongComment[1] > 0) {
-    strongCommentDepth = unlist(Map(
-      function(f)
-        sum(beginStrongComment < f) - sum(endStrongComment <= f) ,
-      endStrongComment
+  finish_statement = function() {
+    statement = trimws(.tablo_transform_unquoted(
+      paste0(parts, collapse = ""), function(text) {
+        text = gsub(" +", " ", text)
+        gsub("\\bif\\b", "IF", chartr("[]{}", "()()", text))
+      }
     ))
-
-    beginStrongComment = beginStrongComment[strongCommentDepth == 0]
-    endStrongComment = endStrongComment[strongCommentDepth == 0]
-
-    fileClean = substr(file, 1, beginStrongComment[1] - 1)
-
-    for (nn in 1:length(endStrongComment)) {
-      if (nn < length(endStrongComment)) {
-        fileClean = paste0(fileClean,
-                           substr(file, endStrongComment[nn] + 5, beginStrongComment[nn + 1] - 1))
-      } else {
-        fileClean = paste0(fileClean, substr(file, endStrongComment[nn] + 5, nchar(file)))
-      }
+    if (nzchar(statement)) {
+      statements[[length(statements) + 1L]] <<- list(
+        statement = statement, comment = trimws(paste0(labels, collapse = ""))
+      )
     }
-  } else{
-    fileClean = file
+    parts <<- character()
+    labels <<- character()
   }
 
-
-  comments = gregexpr("!", fileClean, )[[1]]
-
-
-  if (comments[1] > 0) {
-    beginComment = comments[c(TRUE, FALSE)]
-    endComment = comments[c(FALSE, TRUE)]
-
-
-    fileClean2 = substr(fileClean, 1, beginComment[1] - 1)
-
-    for (nn in 1:length(beginComment)) {
-      if (nn < length(beginComment)) {
-        fileClean2 = paste0(fileClean2,
-                            substr(fileClean, endComment[nn] + 1, beginComment[nn + 1] - 1))
-      } else {
-        fileClean2 = paste0(fileClean2, substr(fileClean, endComment[nn] + 1, nchar(fileClean)))
-      }
-
+  for (i in seq_along(tokens)) {
+    token = tokens[[i]]
+    position = marks[[i]]
+    if (nzchar(quoted)) {
+      if (position == escaped_position) next
+      if (token == "\\") escaped_position = position + 1L
+      if (token == quoted) quoted = ""
+      next
     }
-  } else{
-    fileClean2 = fileClean
+    if (token == "![[!") {
+      if (!in_comment && strong_depth == 0L) append_part(position - 1L)
+      strong_depth = strong_depth + 1L
+      next
+    }
+    if (strong_depth > 0L) {
+      if (token == "!]]!") {
+        strong_depth = strong_depth - 1L
+        if (!in_comment && strong_depth == 0L) start = ends[[i]] + 1L
+      }
+      next
+    }
+    if (token == "!") {
+      if (!in_comment) append_part(position - 1L)
+      in_comment = !in_comment
+      start = position + 1L
+      next
+    }
+    if (in_comment) next
+    if (token == "!]]!") stop("Unexpected TABLO strong comment end", call. = FALSE)
+    if (token == "#") {
+      append_part(position - 1L)
+      in_label = !in_label
+      start = position + 1L
+      next
+    }
+    if (in_label) next
+    if (token %in% c('"', "'")) quoted = token
+    if (token == ";") {
+      append_part(position - 1L)
+      finish_statement()
+      start = position + 1L
+    }
   }
-
-  smallComment = gregexpr("#", fileClean2, )[[1]]
-
-
-  beginSmallComment = smallComment[c(TRUE,FALSE)]
-  endSmallComment = smallComment[c(FALSE, TRUE)]
-
-
-  exclamations = gregexpr(";", fileClean2, )[[1]]
-
-  if(beginSmallComment[1]==-1){
-    breakLine = exclamations
-  } else{
-    breakLine = Filter(function(f){
-      !any(f>beginSmallComment & f<endSmallComment)
-    }, exclamations)
-
+  if (nzchar(quoted) || in_label || in_comment || strong_depth > 0L) {
+    stop("Unterminated TABLO literal, label or comment", call. = FALSE)
   }
-
-
-  lineBeginnings = c(1,breakLine+1)
-  lineEnds = c(breakLine-1, nchar(fileClean2))
-
-  toReturn = unlist(Map(function(f){
-    trimws(gsub("\\n"," ",gsub("\\r"," ",substr(fileClean2, lineBeginnings[f], lineEnds[f]))))
-  }, 1:length(lineBeginnings)))
-
-  return(toReturn[nchar(toReturn)>0])
-
-  # fileClean2
-  #
-  # inComment = F
-  # strongComment = 0
-  # fileClean = ''
-  #
-  # i=1
-  # while(i<=nchar(file)){
-  #   #for (i in 1:nchar(file)) {
-  #
-  #   if(substr(file,i,i+3)=='![[!' & !inComment){
-  #     strongComment = strongComment + 1
-  #     i = i + 4
-  #   } else if (substr(file,i,i+3)=='!]]!' & !inComment){
-  #     strongComment = strongComment - 1
-  #     i = i + 4
-  #   } else if (substr(file, i, i) == '!' & strongComment==0) {
-  #     inComment = !inComment
-  #   } else if (!inComment & strongComment==0) {
-  #     if (!is.element(substr(file, i, i) , c('\r', '\n'))) {
-  #       fileClean = paste(fileClean, substr(file, i, i), sep = '')
-  #     }
-  #   }
-  #   i=i+1
-  # }
-
-  #return(strsplit(fileClean, ';', fixed = T)[[1]])
-
+  append_part(nchar(source))
+  finish_statement()
+  statements
 }
 
 generateParsedInput = function(statement){
@@ -230,15 +174,18 @@ generateParsedInput = function(statement){
   inParenthesis=0
   element = ''
   elements=list()
+  unquoted = .tablo_mask_literals(statement)
+  i = 1L
 
-  for(i in 1:nchar(statement)){
-    if(substr(statement,i,i)=='(' & inParenthesis==0){
+  for(i in seq_len(nchar(statement))){
+    token = substr(unquoted, i, i)
+    if(token=='(' & inParenthesis==0){
       element = paste(element,substr(statement,i,i),sep='')
       inParenthesis = inParenthesis+1
     }
     else if(inParenthesis==0 & ! substr(statement,i,i) %in% c(' ')){
       break
-    } else if (inParenthesis>0 & substr(statement,i,i)==')'){
+    } else if (inParenthesis>0 & token==')'){
       element = paste(element,substr(statement,i,i),sep='')
       if(inParenthesis==1){
         elements[[length(elements)+1]]=element
@@ -248,7 +195,7 @@ generateParsedInput = function(statement){
     }
     else{
       element = paste(element,substr(statement,i,i),sep='')
-      if(substr(statement,i,i)=='('){
+      if(token=='('){
         inParenthesis = inParenthesis+1
       }
     }
@@ -267,7 +214,7 @@ generateParsedInputEquation = function(statement) {
   # In equation, you can only specify (all,X,Y)
   foundElements = gregexpr(
     "\\(\\s*all\\s*,\\s*[a-z]{1,}[a-z0-9_]{0,}\\s*,\\s*[a-z]{1,}[a-z0-9_]{0,}\\s*\\)",
-    statement,
+    .tablo_mask_literals(statement),
     ignore.case = TRUE
   )
 
@@ -293,14 +240,7 @@ generateParsedInputEquation = function(statement) {
 # This takes as input a filename for a tablo file and returns a list of statements
 tabloToStatements = function(tablo){
 
-  #browser()
-
-  #filename <- 'd:/temp/gtap.tab'
-  lines = fileToLines(tablo)
-
-  # Get a set of lines wiht comments out
-  cleanLines = Map(cleanLine, lines)
-  names(cleanLines)=NULL
+  cleanLines = fileToStatements(tablo)
 
   cleanLines = Map(function(f){
     temp = readFirstWord(f$statement)
@@ -313,7 +253,7 @@ tabloToStatements = function(tablo){
 
 
   # If there is no statement, then use the statment before
-  for(n in 2:length(cleanLines)){
+  for(n in seq_along(cleanLines)[-1L]){
     if(cleanLines[[n]]$class==""){
       cleanLines[[n]]$class = cleanLines[[n-1]]$class
     }
@@ -332,6 +272,8 @@ tabloToStatements = function(tablo){
     return(f)
   },cleanLines)
 
-  return(cleanLinesParsed)
+  .tablo_mark_step_reloads(
+    .mark_optional_read_defaults(.tablo_mark_mappings(.tablo_mark_division(cleanLinesParsed)))
+  )
 
 }

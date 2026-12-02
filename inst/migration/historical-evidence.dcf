@@ -69,7 +69,7 @@ Category: protected-numerical-source
 Path: R/GEModel.R
 Region: identity-normalized-whole-file
 Digest-Algorithm: sha256
-Byte-Digest: bf7d7d18422b4a8e785500e474bf1e95b1d15a06613c26d93a003f8a2e8fe7a8
+Byte-Digest: 56d4ef7a114c92790bd09869a93fd8210afb89fa8fbc311d5b7f3ec0a57ffed3
 Identity-Mode: exact-map-v1
 Predecessor-Identity: tabloToR
 Review-State: reviewed
@@ -82,7 +82,7 @@ Category: protected-numerical-source
 Path: R/sparseElimination.R
 Region: identity-normalized-whole-file
 Digest-Algorithm: sha256
-Byte-Digest: 95599718d6426b857a7335bd3f5ee2233eb40cee97a961e63799b93c33731d7f
+Byte-Digest: dd6af7ae336cf7602bd42788926211fede35cfeedffbce087ce3ad79042417af
 Identity-Mode: exact-map-v1
 Predecessor-Identity: tabloToR
 Review-State: reviewed
@@ -95,7 +95,7 @@ Category: protected-numerical-source
 Path: R/sparseSolver.R
 Region: identity-normalized-whole-file
 Digest-Algorithm: sha256
-Byte-Digest: eb78d3b8dac83fc9f4072afa862a8025384ec6d4eda41f07e8a6c7f1ecfedf1a
+Byte-Digest: 50d7cd01479ee308091b660665a654b4e177c962092f1a85db55d6ec9d7cea5c
 Identity-Mode: exact-map-v1
 Predecessor-Identity: tabloToR
 Review-State: reviewed
@@ -108,7 +108,7 @@ Category: protected-numerical-source
 Path: R/sparseSchurComplement.R
 Region: identity-normalized-whole-file
 Digest-Algorithm: sha256
-Byte-Digest: b5248416eaa5e87234e42ee2fc453a3bba7fb85e8d0d3e149d67d63ac87f6e24
+Byte-Digest: d3f7d1890cff650595f9fc6af2c6222fe2d7b76d7c2c3de22835911aa771ed35
 Identity-Mode: exact-map-v1
 Predecessor-Identity: tabloToR
 Review-State: reviewed
@@ -119,11 +119,11 @@ Schema: gemodelr-historical-evidence-v1
 Record-Id: gemodel-warning-region
 Category: protected-source-region
 Path: R/GEModel.R
-Region: lines-615-615
+Region: lines-613-613
 Digest-Algorithm: sha256
-Byte-Digest: 45a7739bc30f057cdebd4f6d913ee158f851e15621c0bf9a9cbf59650f90dce0
+Byte-Digest: df3d9ed815df6a25de93d1a92ac7f1cf0e72d7dc911144fdf9824ce5cb38bbf5
 Identity-Mode: raw
 Predecessor-Identity: tabloToR
 Review-State: reviewed
 Contract-State: locked
-Rationale: The exact sparseMatrix construction line formerly at line 228 is now at line 615; its text remains unchanged and the numbered region is resealed.
+Rationale: The reviewed sparseMatrix construction line retains its text at line 613 in the audited source.

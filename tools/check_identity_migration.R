@@ -257,7 +257,7 @@ identity_expected_registry_metadata = function() {
     Region = c(
       rep("whole-file", 5L),
       rep("identity-normalized-whole-file", 4L),
-      "lines-615-615"
+      "lines-613-613"
     ),
     `Identity-Mode` = c(rep("raw", 5L), rep("exact-map-v1", 4L), "raw"),
     stringsAsFactors = FALSE,

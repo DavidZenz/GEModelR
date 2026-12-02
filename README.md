@@ -9,11 +9,21 @@ for solving the whole GTAP model and data.
 
 The package is licensed under GPL-3.0-or-later. It builds on the reviewed
 public-domain/CC0 `tabloToR` baseline authored by Maros Ivanic; David Zenz
-maintains GEModelR and authored its sparse and native solver work.
+maintains GEModelR and authored its sparse and native solver work. See the
+[contributor credits](CONTRIBUTORS.md) for attribution details.
+
+<!-- Reviewed attribution evidence
+Evidence-Key: R/GEModel.R::GEModel$loadTablo
+Evidence-Key: R/GEModel.R::GEModel$solveModel
+Evidence-Key: R/processTablo.R::processTablo
+Evidence-Key: R/sparseCompiler.R::sparse_compile_spec
+Evidence-Key: R/sparseSolver.R::sparse_solve_model
+Evidence-Key: src/sparse-schur.cpp::GEModelR_schur_accumulate_global
+-->
 
 ## Install
 
-The GEModelR 0.1.0 package is available from R-universe:
+Install GEModelR from R-universe:
 
 ```r
 install.packages(
@@ -25,7 +35,7 @@ install.packages(
 )
 ```
 
-Check the [R-universe package page](https://davidzenz.r-universe.dev/GEModelR)
+Check the [R-universe build metadata](https://davidzenz.r-universe.dev/api/packages/GEModelR)
 for current platform build availability. To build the current source from
 GitHub, install `remotes` and use:
 
@@ -36,9 +46,12 @@ remotes::install_github("DavidZenz/GEModelR", ref = "main")
 
 Source installation requires a working compiler toolchain for your R and
 platform. Package dependencies are listed in `DESCRIPTION` and are installed
-by standard R package installation tools. Package metadata declares R >= 3.5.0
-and Matrix >= 1.6-5. Current tested Matrix support: 1.6-5 through 1.7-6,
-with combinations varying by R version and platform. See the [backend-selection guide](vignettes/backend-selection.Rmd)
+by standard R package installation tools. Package metadata declares R >= 4.0.0
+and Matrix >= 1.6-5. Recorded Matrix support: 1.6-5 through 1.7-6,
+with combinations varying by R version and platform. Linux CI uses Matrix 1.7-5
+for its minimum-version jobs on R release and R-devel because R 4.6 removed C API
+declarations used by the 1.6-5 archive. The R oldrel-1 jobs exercise Matrix 1.6-5.
+See the [backend-selection guide](vignettes/backend-selection.Rmd)
 and [current GitHub Actions checks](https://github.com/DavidZenz/GEModelR/actions)
 for compatibility details.
 

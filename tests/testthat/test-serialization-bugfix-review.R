@@ -47,7 +47,7 @@ test_that("current verification preserves original approval and verifies both ca
   expect_identical(result$historical_after_sha256,
     "c62a9223ab857b5ed871b856cf8feda0f3c4dd8386fe5d12e0888ffa1416ad3e")
   expect_identical(result$after_sha256,
-    "dc2d3f3ba4fbaae6fc4b20ec7403fc19cf70f9db8c309c93566142e775dee874")
+    "6f4566e6b9077ac1e027814604c98182cdd1eeed240b170b8dc7a90bea8453d4")
   expect_identical(result$current_review$`Review-State`, "technically-verified")
   expect_match(result$current_review$Reviewer, "automated technical review", fixed = TRUE)
   for (candidate in list(result$candidate, result$historical_candidate)) {

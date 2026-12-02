@@ -1,33 +1,46 @@
-sumToMap = function(expr) {
-  if (inherits(expr, "name")) {
-    return(expr)
+.tablo_set_position = function(member, labels, set_name) {
+  positions = match(tolower(as.character(member)), tolower(as.character(labels)))
+  if (anyNA(positions)) {
+    stop(sprintf("$POS cannot resolve a member of SET %s", set_name),
+         call. = FALSE)
   }
-
-  if (expr[[1]] == 'sum') {
-    index = expr[[2]]
-    set = expr[[3]]
-    expression = expr[[4]]
-
-    expr[[2]] = str2lang('unlist()')
-    expr[[4]] = NULL
-    expr[[3]] = NULL
-    expr[[2]][[2]] = str2lang(sprintf(
-      'Map(function(%s)%s,%s)',
-      deparse1(index),
-      paste0(deparse1(sumToMap(expression)),collapse=' '),
-      deparse1(set)
-    ))
-
-  }else  if (length(expr) > 1) {
-    for (i in 2:length(expr)) {
-      expr[[i]] = sumToMap(expr[[i]])
-    }
-
-  }
-  return(expr)
+  positions
 }
 
+sumToMap = function(expr, index_sets = list()) {
+  if (!is.call(expr)) return(expr)
+  op = expr[[1L]]
 
+  if (identical(op, as.name("setpos"))) {
+    set = if (length(expr) == 3L) expr[[3L]] else if (
+      length(expr) == 2L && is.name(expr[[2L]])
+    ) index_sets[[as.character(expr[[2L]])]]
+    if (!is.name(set)) stop("$POS requires a known index set", call. = FALSE)
+    return(call(".tablo_set_position", sumToMap(expr[[2L]], index_sets),
+                set, as.character(set)))
+  }
+  if (identical(op, as.name("for"))) {
+    index_sets[[as.character(expr[[2L]])]] = expr[[3L]]
+    expr[[4L]] = sumToMap(expr[[4L]], index_sets)
+    return(expr)
+  }
+  if (identical(op, as.name("sum")) && length(expr) == 4L) {
+    index = expr[[2L]]
+    set = expr[[3L]]
+    index_sets[[as.character(index)]] = set
+    expression = sumToMap(expr[[4L]], index_sets)
+    mapped = str2lang(sprintf("Map(function(%s)%s, %s)",
+                              deparse1(index), deparse1(expression),
+                              deparse1(set)))
+    return(call("sum", call("unlist", mapped)))
+  }
+  for (i in seq_along(expr)[-1L]) {
+    if (!identical(expr[[i]], quote(expr = ))) {
+      expr[i] = list(sumToMap(expr[[i]], index_sets))
+    }
+  }
+  expr
+}
 
 generateFormulas = function(formulaStatements) {
   toRet = list()

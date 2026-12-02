@@ -61,15 +61,14 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # Run 37273713572, attempt 1, recorded all 30 provisional tuples.
-      # Its six exact Matrix 1.6-5 source failures (OBJECT undeclared) exclude
-      # release/devel on macOS serial and Windows serial/OpenMP only.
-      # All five oldrel-1 / 1.6-5 pairings passed and remain explicit below.
-      # Raw failed rows/logs: hosted-evidence/hosted-run-37273713572-1.json.
+      # Matrix 1.6-5 still covers the package floor on the R 4.5 line.
+      # R 4.6 removed declarations for C entry points used by that archive.
+      # Use 1.7-5 as the Linux release/devel minimum endpoint and keep testing
+      # the independently resolved current endpoint on every supported profile.
       matrix:
         include:
-          - {platform: Linux, os: ubuntu-latest, r: release, build: serial, openmp: forbidden, candidate: minimum, matrix-version: '1.6-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.6-5.tar.gz'}
-          - {platform: Linux, os: ubuntu-latest, r: release, build: openmp, openmp: required, candidate: minimum, matrix-version: '1.6-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.6-5.tar.gz'}
+          - {platform: Linux, os: ubuntu-latest, r: release, build: serial, openmp: forbidden, candidate: minimum, matrix-version: '1.7-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.7-5.tar.gz'}
+          - {platform: Linux, os: ubuntu-latest, r: release, build: openmp, openmp: required, candidate: minimum, matrix-version: '1.7-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.7-5.tar.gz'}
           - {platform: Linux, os: ubuntu-latest, r: release, build: serial, openmp: forbidden, candidate: current}
           - {platform: macOS, os: macos-latest, r: release, build: serial, openmp: forbidden, candidate: current}
           - {platform: Windows, os: windows-latest, r: release, build: serial, openmp: forbidden, candidate: current}
@@ -85,8 +84,8 @@ jobs:
           - {platform: Windows, os: windows-latest, r: oldrel-1, build: serial, openmp: forbidden, candidate: current}
           - {platform: Linux, os: ubuntu-latest, r: oldrel-1, build: openmp, openmp: required, candidate: current}
           - {platform: Windows, os: windows-latest, r: oldrel-1, build: openmp, openmp: required, candidate: current}
-          - {platform: Linux, os: ubuntu-latest, r: devel, build: serial, openmp: forbidden, candidate: minimum, matrix-version: '1.6-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.6-5.tar.gz'}
-          - {platform: Linux, os: ubuntu-latest, r: devel, build: openmp, openmp: required, candidate: minimum, matrix-version: '1.6-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.6-5.tar.gz'}
+          - {platform: Linux, os: ubuntu-latest, r: devel, build: serial, openmp: forbidden, candidate: minimum, matrix-version: '1.7-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.7-5.tar.gz'}
+          - {platform: Linux, os: ubuntu-latest, r: devel, build: openmp, openmp: required, candidate: minimum, matrix-version: '1.7-5', matrix-url: 'https://cran.r-project.org/src/contrib/Archive/Matrix/Matrix_1.7-5.tar.gz'}
           - {platform: Linux, os: ubuntu-latest, r: devel, build: serial, openmp: forbidden, candidate: current}
           - {platform: macOS, os: macos-latest, r: devel, build: serial, openmp: forbidden, candidate: current}
           - {platform: Windows, os: windows-latest, r: devel, build: serial, openmp: forbidden, candidate: current}

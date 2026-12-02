@@ -1469,13 +1469,20 @@ release_gate_validate_name = function(root, parseStatus) {
   verified = tryCatch(
     {
       version = release_gate_single_markers(readLines(path, warn = FALSE), "Name-Evidence-Version")[[1L]]
-      if (identical(version, "2")) {
+      if (version %in% c("2", "3")) {
         repositoryPath = release_gate_resolve_evidence_path(root, "docs/release/REPOSITORY.md")
         if (is.null(repositoryPath)) stop("Missing reservation authority")
         repository = release_gate_single_markers(readLines(repositoryPath, warn = FALSE),
           c("Owner-Slug", "Repository-Name"))
         approvedRepository = paste(repository[["Owner-Slug"]], repository[["Repository-Name"]], sep = "/")
-        tool$name_check_verify_report(path, require_review = TRUE, authorized_repository = approvedRepository)
+        candidateVersion = NULL
+        if (identical(version, "3")) {
+          metadata = release_gate_resolve_evidence_path(root, "DESCRIPTION")
+          if (is.null(metadata)) stop("Missing patch release identity")
+          candidateVersion = unname(read.dcf(metadata, fields = "Version")[1L, 1L])
+        }
+        tool$name_check_verify_report(path, require_review = TRUE,
+          authorized_repository = approvedRepository, patch_version = candidateVersion)
       } else tool$name_check_verify_report(path, require_review = TRUE)
       TRUE
     },
@@ -1496,7 +1503,10 @@ release_gate_validate_name = function(root, parseStatus) {
   values = vapply(markers, `[[`, character(1), 1L)
   approved = identical(values[["Name"]], "GEModelR") &&
     values[["Check-Kind"]] %in% c("initial", "reservation", "release") &&
-    values[["Overall-Result"]] %in% c("NAME_AVAILABLE_NO_EXACT_COLLISION", "NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION") &&
+    values[["Overall-Result"]] %in% c(
+      "NAME_AVAILABLE_NO_EXACT_COLLISION", "NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION",
+      "NAME_AVAILABLE_WITH_VERIFIED_PATCH_REGISTRATION"
+    ) &&
     values[["Reviewer"]] %in% c("David Zenz", "Codex automated technical review (maintainer-requested)")
   if (!approved) {
     return(list(error = release_gate_integrated_failure(

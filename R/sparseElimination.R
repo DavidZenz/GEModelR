@@ -210,8 +210,9 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
   if (!inherits(A, "sparseMatrix") || nrow(A) != ncol(A)) {
     stop("BTF solver requires a square sparse matrix", call. = FALSE)
   }
+  check_rank = is.null(rhs)
   rhs = as.numeric(rhs)
-  if (length(rhs) != nrow(A) || any(!is.finite(rhs))) {
+  if (!check_rank && (length(rhs) != nrow(A) || any(!is.finite(rhs)))) {
     stop("BTF solver received an invalid right-hand side", call. = FALSE)
   }
   decomposition = Matrix::dmperm(A, nAns = 4L, seed = 0L)
@@ -221,8 +222,8 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
     stop("BTF decomposition has non-square diagonal blocks", call. = FALSE)
   }
   permuted = A[decomposition$p, decomposition$q, drop = FALSE]
-  permuted_rhs = rhs[decomposition$p]
-  solution = numeric(nrow(A))
+  permuted_rhs = if (!check_rank) rhs[decomposition$p]
+  solution = if (!check_rank) numeric(nrow(A))
   for (block in rev(seq_along(row_sizes))) {
     row_start = decomposition$r[[block]] + 1L
     row_end = decomposition$r[[block + 1L]]
@@ -243,6 +244,7 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
         stop(sprintf("BTF singleton block %s has a zero pivot", block),
              call. = FALSE)
       }
+      if (check_rank) next
       value = permuted_rhs[[row]] / diagonal
       solution[[column]] = value
       earlier = positions[permuted@i[positions] < row - 1L]
@@ -264,6 +266,10 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
           "BTF factorization failed in block %s (size %s): %s",
           block, size, conditionMessage(factor)
         ), call. = FALSE)
+      }
+      if (check_rank) {
+        rm(local, factor)
+        next
       }
       local_solution = tryCatch(
         as.numeric(Matrix::solve(factor, permuted_rhs[rows])),
@@ -287,6 +293,7 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
       rm(local, factor, local_solution)
     }
   }
+  if (check_rank) return(invisible(TRUE))
   result = numeric(length(solution))
   result[decomposition$q] = solution
   if (any(!is.finite(result))) stop("BTF returned a non-finite solution",

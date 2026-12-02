@@ -670,6 +670,10 @@ sparse_exact_schur_solve = function(
     stop("GEModelR.sparse.schur_refinement_iterations must be non-negative",
          call. = FALSE)
   }
+  # A consistent right-hand side can converge even when the solution is
+  # undetermined. Check the sparse system by block before building the Schur
+  # workspace, without forming a dense Schur complement for the rank check.
+  sparse_btf_solve(A, rhs = NULL, lu_order = lu_order)
   system = sparse_exact_schur_build(
     A, row_group, column_group, local_count, region_count, global_group,
     rhs = rhs, lu_order = lu_order, region_batch_size = region_batch_size,

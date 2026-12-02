@@ -1027,11 +1027,11 @@ phase02_original_read_registry = function(registry_path) {
     "49ed115d2cfac35b11b04e86421c236686e132abcb5d8f40d58aafd69ce9b2b0",
     "4e8ab0c70d662abe8a1328a5c66f76938a3d610b630de400a057af14153f7113",
     "a4eb96dd86ad2ee4ead588fe7b275e7f5916f5de6bd1d59ba0587f9cec3b48ca",
-    "bf7d7d18422b4a8e785500e474bf1e95b1d15a06613c26d93a003f8a2e8fe7a8",
-    "95599718d6426b857a7335bd3f5ee2233eb40cee97a961e63799b93c33731d7f",
-    "eb78d3b8dac83fc9f4072afa862a8025384ec6d4eda41f07e8a6c7f1ecfedf1a",
-    "b5248416eaa5e87234e42ee2fc453a3bba7fb85e8d0d3e149d67d63ac87f6e24",
-    "45a7739bc30f057cdebd4f6d913ee158f851e15621c0bf9a9cbf59650f90dce0"
+    "56d4ef7a114c92790bd09869a93fd8210afb89fa8fbc311d5b7f3ec0a57ffed3",
+    "dd6af7ae336cf7602bd42788926211fede35cfeedffbce087ce3ad79042417af",
+    "50d7cd01479ee308091b660665a654b4e177c962092f1a85db55d6ec9d7cea5c",
+    "d3f7d1890cff650595f9fc6af2c6222fe2d7b76d7c2c3de22835911aa771ed35",
+    "df3d9ed815df6a25de93d1a92ac7f1cf0e72d7dc911144fdf9824ce5cb38bbf5"
   )
   if (!identical(names(value), names(expected)) || nrow(value) != 10L ||
       anyDuplicated(value[["Record-Id"]]) ||
@@ -1204,7 +1204,7 @@ phase02_compare_migration_artifacts = function(
     "DEPENDENCY-LICENSE-AUDIT.md", "release-license.dcf",
     "matrix-support.dcf", "matrix-supported.csv"
   ))
-  reviewed_fingerprint = "dff2b8054c4f03051dfa919fc46c00b1"
+  reviewed_fingerprint = "f2d351599a112fa5cadb49f03f137e0a"
   if ("Source-File-Count" %in% drift && !is.null(source_state) &&
       identical(unname(canonical[["Source-File-Count"]]), "21") &&
       identical(unname(observed[["Source-File-Count"]]), "25") &&

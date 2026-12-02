@@ -35,8 +35,10 @@ allowlists against that reconstructed model. An existing receiver is not
 mutated unless every validation and reconstruction step completes.
 
 Current files must carry the exact installed package name and version plus the
-reviewed source-lineage fingerprint. The only predecessor accepted is the exact
-tagged predecessor package name, version, and fingerprint in
+reviewed source-lineage fingerprint. GEModelR 0.1.1 also restores schema-1
+checkpoints written by GEModelR 0.1.0 with that exact lineage fingerprint.
+The only pre-rename predecessor accepted is the exact tagged predecessor package
+name, version, and fingerprint in
 `migration/predecessor-fingerprints.dcf`, whose lineage must be reviewed and
 whose reachability must be approved. Missing, untagged, malformed, stale, or
 unallowlisted lineage is rejected before receiver mutation. An accepted

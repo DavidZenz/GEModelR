@@ -1,8 +1,8 @@
 Package: GEModelR
 Type: Package
 Title: GEMPACK-Style TABLO Models in R with Sparse and Legacy Solvers
-Version: 0.1.0
-Depends: R (>= 3.5.0)
+Version: 0.1.1
+Depends: R (>= 4.0.0)
 Authors@R: c(
     person("David", "Zenz", email = "zenz@wiiw.ac.at",
            role = c("aut", "cre", "cph")),

@@ -242,6 +242,97 @@ name_check_github_reservation = function(raw, name, repository) {
   list(reserved = any(matching) && all(owned[matching]), count = sum(matching & owned))
 }
 
+name_check_patch_queries = function(name, repository, version, kind) {
+  parts = function(value, pattern) {
+    is.character(value) && length(value) == 1L && !is.na(value) &&
+      grepl(pattern, value)
+  }
+  if (!identical(kind, "release") ||
+      !parts(repository, "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$") ||
+      !identical(sub(".*/", "", repository), name) ||
+      !parts(version, "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.][1-9][0-9]*$")) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  owner = name_check_ascii_fold(sub("/.*", "", repository))
+  api = paste0("https://api.github.com/repos/", repository)
+  c(package = paste0("https://", owner, ".r-universe.dev/api/packages/", name),
+    repository = api, branch = paste0(api, "/git/ref/heads/main"))
+}
+
+name_check_patch_search_query = function(name) {
+  paste0("https://r-universe.dev/api/search?q=package%3A",
+         utils::URLencode(name, reserved = TRUE), "&limit=100&skip=0")
+}
+
+name_check_is_json_object = function(value) {
+  is.list(value) && !is.null(names(value)) && !anyDuplicated(names(value))
+}
+
+name_check_patch_json = function(value) {
+  if (!is.raw(value) || !length(value) || length(value) > 100 * 1024) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  data = tryCatch(jsonlite::fromJSON(rawToChar(value), simplifyVector = FALSE),
+                  error = function(error) NULL)
+  if (!name_check_is_json_object(data)) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  data
+}
+
+name_check_verify_patch_registration = function(name, repository, version, kind,
+                                                 search, evidence) {
+  queries = name_check_patch_queries(name, repository, version, kind)
+  if (!is.list(evidence) || !identical(names(evidence), names(queries))) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  metadata = lapply(evidence, name_check_patch_json)
+  index = name_check_patch_json(search)
+  result = index[["results"]]
+  if (!is.list(result) || length(result) != 1L ||
+      !isTRUE(index[["total"]] == 1L) || !isTRUE(index[["skip"]] == 0L) ||
+      !isTRUE(index[["limit"]] == 100L) ||
+      !name_check_is_json_object(index[["query"]]) ||
+      !identical(index[["query"]][["_nocasepkg"]], name_check_ascii_fold(name))) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  owner = name_check_ascii_fold(sub("/.*", "", repository))
+  pkg = metadata$package
+  gh = metadata$repository
+  ref = metadata$branch
+  objects = list(result[[1L]], gh[["owner"]], ref[["object"]], pkg[["_commit"]])
+  if (!all(vapply(objects, name_check_is_json_object, logical(1)))) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  published = pkg[["Version"]]
+  prefix = sub("[.][^.]+$", "", version)
+  expected_patch = suppressWarnings(as.integer(sub("^.*[.]", "", version)))
+  previous = paste(prefix, expected_patch - 1L, sep = ".")
+  oid = ref[["object"]][["sha"]]
+  id = gh[["owner"]][["id"]]
+  if (!identical(result[[1L]][["Package"]], name) ||
+      !identical(result[[1L]][["_user"]], owner) ||
+      !is.numeric(id) || length(id) != 1L || !is.finite(id) || id <= 0 || id != floor(id) ||
+      !isTRUE(result[[1L]][["_uuid"]] == id) ||
+      !identical(gh[["full_name"]], repository) ||
+      !identical(tolower(gh[["owner"]][["login"]]), owner) ||
+      !identical(gh[["private"]], FALSE) || !identical(gh[["default_branch"]], "main") ||
+      !identical(pkg[["Package"]], name) ||
+      !identical(pkg[["_user"]], owner) ||
+      !identical(pkg[["_owner"]], owner) ||
+      !identical(pkg[["_registered"]], TRUE) ||
+      !identical(pkg[["_upstream"]], paste0("https://github.com/", repository)) ||
+      is.na(expected_patch) || !identical(published, previous) ||
+      !identical(ref[["ref"]], "refs/heads/main") ||
+      !identical(ref[["object"]][["type"]], "commit") ||
+      !is.character(oid) || length(oid) != 1L || is.na(oid) ||
+      !grepl("^[0-9a-f]{40}$", oid) ||
+      !identical(pkg[["_commit"]][["id"]], oid)) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
+  TRUE
+}
+
 name_check_parse_count = function(source_id, value) {
   if (!source_id %in% c("github", "r-universe")) {
     name_check_fail("NAME_SOURCE_COUNT_UNSUPPORTED")
@@ -517,7 +608,9 @@ name_check_evaluate_fixture = function(name, sources,
                                         check_kind = "initial",
                                         checked_at = name_check_timestamp(),
                                         fail_on_collision = TRUE,
-                                        authorized_repository = NULL) {
+                                        authorized_repository = NULL,
+                                        patch_version = NULL,
+                                        patch_evidence = NULL) {
   name = name_check_validate_name(name)
   check_kind = name_check_validate_kind(check_kind)
   if (!is.character(checked_at) || length(checked_at) != 1L ||
@@ -550,6 +643,10 @@ name_check_evaluate_fixture = function(name, sources,
   names(detail_sets) = required
   collisions = character()
   reservation_count = 0L
+  owned_registration = NULL
+  if (!is.null(patch_version) || !is.null(patch_evidence)) {
+    name_check_patch_queries(name, authorized_repository, patch_version, check_kind)
+  }
   for (index in seq_along(required)) {
     source_id = required[[index]]
     source = sources[[index]]
@@ -629,15 +726,29 @@ name_check_evaluate_fixture = function(name, sources,
       reservation_count = sum(vapply(reservation, `[[`, integer(1), "count"))
       details$result[owned] = "reserved"
     }
+    if (identical(source_id, "r-universe") && !is.null(patch_version)) {
+      if (length(pages) != 1L || !identical(candidates, name) ||
+          !identical(pages[[1L]]$query, name_check_patch_search_query(name))) {
+        name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+      }
+      search = pages[[1L]]$raw
+      name_check_verify_patch_registration(name, authorized_repository, patch_version,
+                                           check_kind, search, patch_evidence)
+      owned_registration = c(list(search = search), patch_evidence)
+      details$result = "existing"
+    }
     query = paste(details$query, collapse = " + ")
     raw_md5 = name_check_parent_hash(details)
     detail_sets[[source_id]] = details
     exact = unique(name_check_exact_matches(name, candidates))
     reserved = identical(source_id, "github") && any(details$result == "reserved") &&
       !any(details$result == "collision")
-    if (length(exact) && !reserved) {
+    existing = identical(source_id, "r-universe") && !is.null(owned_registration)
+    if (length(exact) && !reserved && !existing) {
       collisions = c(collisions, paste0(source_id, ":", exact))
     }
+    disposition = if (reserved) "reserved" else if (existing) "existing" else
+      if (length(exact)) "collision" else "pass"
     rows[[index]] = data.frame(
       source_id = source_id,
       source = unname(labels[[source_id]]),
@@ -645,9 +756,12 @@ name_check_evaluate_fixture = function(name, sources,
       available = "yes",
       raw_md5 = raw_md5,
       exact_matches = if (length(exact)) paste(exact, collapse = ",") else "NONE",
-      result = if (reserved) "reserved" else if (length(exact)) "collision" else "pass",
+      result = disposition,
       stringsAsFactors = FALSE
     )
+  }
+  if (!is.null(owned_registration) && reservation_count != 1L) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
   }
   source_frame = do.call(rbind, rows)
   rownames(source_frame) = NULL
@@ -657,6 +771,8 @@ name_check_evaluate_fixture = function(name, sources,
     checked_at_utc = checked_at,
     overall_result = if (length(collisions)) {
       "NAME_EXACT_COLLISION"
+    } else if (!is.null(owned_registration)) {
+      "NAME_AVAILABLE_WITH_VERIFIED_PATCH_REGISTRATION"
     } else if (reservation_count > 0L) {
       "NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION"
     } else {
@@ -665,6 +781,8 @@ name_check_evaluate_fixture = function(name, sources,
     sources = source_frame,
     source_details = detail_sets,
     collisions = collisions,
+    patch_version = patch_version,
+    patch_registration = owned_registration,
     reservation = if (reservation_count > 0L) list(
       repository = authorized_repository, count = reservation_count
     ) else NULL
@@ -734,12 +852,14 @@ name_check_write_report = function(result, output) {
       "|query=", details$query[[index]]
     )
   }, character(1))
+  patch = result$patch_registration
+  evidence_version = if (!is.null(patch)) "3" else if (is.null(result$reservation)) "1" else "2"
   lines = c(
     "# GEModelR Name Availability Evidence",
     "",
     "## Configuration",
     "",
-    paste0("Name-Evidence-Version: ", if (is.null(result$reservation)) "1" else "2"),
+    paste0("Name-Evidence-Version: ", evidence_version),
     paste0("Name: ", result$name),
     paste0("Check-Kind: ", result$check_kind),
     paste0("Checked-At-UTC: ", result$checked_at_utc),
@@ -749,6 +869,13 @@ name_check_write_report = function(result, output) {
     if (!is.null(result$reservation)) c(
       paste0("Authorized-Repository: ", result$reservation$repository),
       paste0("Reserved-Repository-Count: ", result$reservation$count)
+    ),
+    if (!is.null(patch)) c(
+      paste0("Patch-Release-Version: ", result$patch_version),
+      vapply(names(patch), function(key) {
+        encoded = gsub("[[:space:]]", "", jsonlite::base64_enc(patch[[key]]))
+        paste0("Patch-Raw-", key, ": ", encoded)
+      }, character(1))
     ),
     "",
     "The check uses ASCII case-folded exact matching. Substrings and Unicode",
@@ -775,7 +902,10 @@ name_check_write_report = function(result, output) {
     paste0(
       "Run `Rscript --vanilla tools/check_name_availability.R --name ",
       result$name, " --output docs/release/NAME-CHECK.md --check-kind ",
-      result$check_kind, "`."
+      result$check_kind,
+      if (!is.null(patch)) paste0(" --authorized-repository ", result$reservation$repository,
+                                 " --patch-version ", result$patch_version),
+      "`."
     ),
     "A fresh `reservation` check is required immediately before repository",
     "reservation. A fresh `release` check is required immediately before",
@@ -827,7 +957,8 @@ name_check_parse_machine_rows = function(lines, prefix, fields) {
                 stringsAsFactors = FALSE)
 }
 
-name_check_verify_report = function(path, require_review = TRUE, authorized_repository = NULL) {
+name_check_verify_report = function(path, require_review = TRUE, authorized_repository = NULL,
+                                    patch_version = NULL) {
   if (!file.exists(path)) name_check_fail("NAME_REPORT_MISSING")
   lines = tryCatch(
     readLines(path, warn = FALSE, encoding = "UTF-8"),
@@ -843,12 +974,13 @@ name_check_verify_report = function(path, require_review = TRUE, authorized_repo
     name_check_fail("NAME_REPORT_MALFORMED")
   }
   values = vapply(values, `[[`, character(1), 1L)
-  if (!values[["Name-Evidence-Version"]] %in% c("1", "2")) {
+  if (!values[["Name-Evidence-Version"]] %in% c("1", "2", "3")) {
     name_check_fail("NAME_REPORT_VERSION_UNSUPPORTED")
   }
   name_check_validate_name(values[["Name"]])
   name_check_validate_kind(values[["Check-Kind"]])
-  reserved_report = identical(values[["Name-Evidence-Version"]], "2")
+  patch_report = identical(values[["Name-Evidence-Version"]], "3")
+  reserved_report = patch_report || identical(values[["Name-Evidence-Version"]], "2")
   if (reserved_report) {
     repository = name_check_marker(lines, "Authorized-Repository")
     count = name_check_marker(lines, "Reserved-Repository-Count")
@@ -858,8 +990,29 @@ name_check_verify_report = function(path, require_review = TRUE, authorized_repo
       name_check_fail("NAME_REPORT_RESERVATION_UNAUTHORIZED")
     }
   }
-  expected_result = if (reserved_report) "NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION" else
-    "NAME_AVAILABLE_NO_EXACT_COLLISION"
+  if (patch_report) {
+    version = name_check_marker(lines, "Patch-Release-Version")
+    if (!identical(version, patch_version)) name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+    queries = name_check_patch_queries(values[["Name"]], authorized_repository, version,
+                                      values[["Check-Kind"]])
+    fields = c("search", names(queries))
+    evidence = stats::setNames(lapply(fields, function(key) {
+      value = name_check_marker(lines, paste0("Patch-Raw-", key))
+      if (length(value) != 1L || nchar(value) > 140000L ||
+          !grepl("^[A-Za-z0-9+/]+={0,2}$", value)) {
+        name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+      }
+      jsonlite::base64_dec(value)
+    }), fields)
+    name_check_verify_patch_registration(values[["Name"]], authorized_repository,
+                                         version, values[["Check-Kind"]],
+                                         evidence$search, evidence[names(queries)])
+  }
+  expected_result = if (patch_report) {
+    "NAME_AVAILABLE_WITH_VERIFIED_PATCH_REGISTRATION"
+  } else if (reserved_report) {
+    "NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION"
+  } else "NAME_AVAILABLE_NO_EXACT_COLLISION"
   if (!identical(values[["Overall-Result"]], expected_result)) {
     name_check_fail("NAME_REPORT_NOT_CLEAR")
   }
@@ -876,11 +1029,14 @@ name_check_verify_report = function(path, require_review = TRUE, authorized_repo
   reserved_rows = reserved_report & source_rows$source_id == "github" &
     source_rows$matches == values[["Name"]] & source_rows$result == "reserved"
   if (reserved_report && sum(reserved_rows) != 1L) name_check_fail("NAME_REPORT_RESERVATION_UNAUTHORIZED")
+  existing_rows = patch_report & source_rows$source_id == "r-universe" &
+    source_rows$matches == values[["Name"]] & source_rows$result == "existing"
+  if (patch_report && sum(existing_rows) != 1L) name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
   if (!identical(source_rows$source_id, name_check_source_ids()) ||
       any(source_rows$available != "yes") ||
       any(!grepl("^[0-9a-f]{32}$", source_rows[["raw-md5"]])) ||
-      any(source_rows$matches != "NONE" & !reserved_rows) ||
-      any(source_rows$result != "pass" & !reserved_rows) ||
+      any(source_rows$matches != "NONE" & !reserved_rows & !existing_rows) ||
+      any(source_rows$result != "pass" & !reserved_rows & !existing_rows) ||
       any(!grepl("^https://", source_rows$query))) {
     name_check_fail("NAME_REPORT_SOURCE_ROWS_INVALID")
   }
@@ -895,13 +1051,25 @@ name_check_verify_report = function(path, require_review = TRUE, authorized_repo
   reserved_details = reserved_report & detail_rows$source_id == "github" &
     detail_rows$matches == values[["Name"]] & detail_rows$result == "reserved"
   if (reserved_report && sum(reserved_details) != 1L) name_check_fail("NAME_REPORT_RESERVATION_UNAUTHORIZED")
+  existing_details = patch_report & detail_rows$source_id == "r-universe" &
+    detail_rows$matches == values[["Name"]] & detail_rows$result == "existing"
+  if (patch_report && (sum(detail_rows$source_id == "r-universe") != 1L ||
+                       sum(existing_details) != 1L ||
+                       !identical(detail_rows$query[existing_details],
+                                  name_check_patch_search_query(values[["Name"]])) ||
+                       !identical(detail_rows[["declared-count"]][existing_details], "1") ||
+                       !identical(detail_rows[["returned-count"]][existing_details], "1") ||
+                       !identical(detail_rows[["raw-md5"]][existing_details],
+                                  name_check_raw_hash(evidence$search, "r-universe")))) {
+    name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
+  }
   if (nrow(detail_rows) < length(name_check_source_ids()) ||
       !identical(unique(detail_rows$source_id), name_check_source_ids()) ||
       anyDuplicated(detail_rows[["detail-id"]]) ||
       any(detail_rows$available != "yes") ||
       any(!grepl("^[0-9a-f]{32}$", detail_rows[["raw-md5"]])) ||
-      any(detail_rows$matches != "NONE" & !reserved_details) ||
-      any(detail_rows$result != "pass" & !reserved_details) ||
+      any(detail_rows$matches != "NONE" & !reserved_details & !existing_details) ||
+      any(detail_rows$result != "pass" & !reserved_details & !existing_details) ||
       any(!grepl("^https://", detail_rows$query)) ||
       any(!detail_rows$completeness %in% c(
         "manifest", "complete", "count-probe"
@@ -936,11 +1104,14 @@ name_check_verify_report = function(path, require_review = TRUE, authorized_repo
       stringsAsFactors = FALSE
     )
     parent = source_rows[source_rows$source_id == source_id, , drop = FALSE]
+    expected_result = if (reserved_report && source_id == "github") "reserved" else
+      if (patch_report && source_id == "r-universe") "existing" else "pass"
+    expected_match = if (expected_result == "pass") "NONE" else values[["Name"]]
     if (nrow(parent) != 1L ||
         !identical(parent$query, paste(normalized$query, collapse = " + ")) ||
         !identical(parent[["raw-md5"]], name_check_parent_hash(normalized)) ||
-        (!identical(parent$matches, "NONE") && !(reserved_report && source_id == "github" && parent$matches == values[["Name"]])) ||
-        (!identical(parent$result, "pass") && !(reserved_report && source_id == "github" && parent$result == "reserved"))) {
+        !identical(parent$matches, expected_match) ||
+        !identical(parent$result, expected_result)) {
       name_check_fail("NAME_REPORT_SOURCE_ROWS_INVALID")
     }
   }
@@ -1153,10 +1324,13 @@ name_check_bioc_repositories = function(
     ),
     "\\1"
   )
-  repositories = unique(c(repositories, name_check_regex_values(
-    release_text, paste0('/packages/', version_pattern,
-      '/(bioc|data/annotation|data/experiment|workflows|books)/html/'), "\\1"
-  )))
+  known = c("bioc", "data/annotation", "data/experiment", "workflows", "books")
+  # BiocViews can repeat the same repository link thousands of times.
+  linked = vapply(known, function(repository) {
+    grepl(paste0("/packages/", version, "/", repository, "/html/"),
+          release_text, fixed = TRUE)
+  }, logical(1))
+  repositories = unique(c(repositories, known[linked]))
   if (!length(repositories)) {
     if (!grepl("BiocView|AnnotationData[.]html|ExperimentData[.]html",
                release_text)) {
@@ -1655,7 +1829,8 @@ name_check_main = function(args = commandArgs(trailingOnly = TRUE)) {
   verify_report = name_check_cli_value(args, "--verify-report")
   if (!is.null(verify_report)) {
     name_check_verify_report(verify_report, require_review = TRUE,
-      authorized_repository = name_check_cli_value(args, "--authorized-repository"))
+      authorized_repository = name_check_cli_value(args, "--authorized-repository"),
+      patch_version = name_check_cli_value(args, "--patch-version"))
     message("report_status=approved")
     return(invisible(TRUE))
   }
@@ -1681,13 +1856,20 @@ name_check_main = function(args = commandArgs(trailingOnly = TRUE)) {
     args, "--check-kind", default = "initial"
   )
   authorized_repository = name_check_cli_value(args, "--authorized-repository")
+  patch_version = name_check_cli_value(args, "--patch-version")
+  patch_evidence = if (!is.null(patch_version)) {
+    queries = name_check_patch_queries(name, authorized_repository, patch_version, check_kind)
+    lapply(queries, name_check_download, source_id = "patch-registration",
+           maximum_bytes = 100 * 1024)
+  }
   sources = name_check_collect_live(name)
   result = name_check_evaluate_fixture(
     name, sources, check_kind = check_kind, fail_on_collision = FALSE,
-    authorized_repository = authorized_repository
+    authorized_repository = authorized_repository,
+    patch_version = patch_version, patch_evidence = patch_evidence
   )
   name_check_write_report(result, output)
-  if (!result$overall_result %in% c("NAME_AVAILABLE_NO_EXACT_COLLISION", "NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION")) {
+  if (identical(result$overall_result, "NAME_EXACT_COLLISION")) {
     name_check_fail("NAME_EXACT_COLLISION")
   }
   message(paste0("overall_result=", result$overall_result))

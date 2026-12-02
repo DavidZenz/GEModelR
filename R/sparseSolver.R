@@ -670,6 +670,7 @@ sparse_make_state = function(data) {
   .transaction_fault(
     "commit-accepted-state", list(engine = record$loaded_engine)
   )
+  record$state$.accepted_simulation = TRUE
   model$sparseState = record$state
   model$sparseIndex = record$index
   model$solution = record$solution
@@ -697,6 +698,29 @@ sparse_make_state = function(data) {
   invisible(model)
 }
 
+.sparse_run_postsim = function(state, index, spec, check_assertions = TRUE) {
+  for (action in spec$post_actions) {
+    if (action$class == "assertion" && !check_assertions) next
+    .tablo_check_mappings(sparse_state_data(state), action$mapping_dependencies)
+    if (action$class %in% c("set", "coefficient", "mapping", "read")) {
+      bindings = list2env(sparse_state_data(state),
+                          parent = environment(.sparse_run_postsim))
+      state$data[[action$field]] = eval(action$expression, bindings)
+    }
+    missing = setdiff(action$sets, names(index$sets))
+    if (length(missing)) {
+      index$sets[missing] = .tablo_index_sets(state$data, missing)
+    }
+    if (action$class == "assertion") {
+      .check_tablo_assertions(list(action), state, index, phase = "postsim")
+    } else if (action$class == "formula") {
+      sparse_apply_updates(state, index, spec, updates = list(action))
+    }
+  }
+  .tablo_check_mappings(sparse_state_data(state), spec$post_mappings)
+  index
+}
+
 .retry_postsim_from_record = function(model, diagnostics = FALSE) {
   record = model$.postsimRecord
   required = c(
@@ -708,16 +732,30 @@ sparse_make_state = function(data) {
     stop("No retryable post-simulation record is available", call. = FALSE)
   }
   state = sparse_make_state(record$state_data)
+  state$.accepted_simulation = TRUE
   if (!is.null(record$structural_cache)) {
     state$.solver_cache = record$structural_cache
   }
+  output_index = record$index
   tryCatch({
     .transaction_phase("post-update", {
       .transaction_fault("post-update")
       if (isTRUE(record$postsim)) {
         sparse_apply_updates(
           state, record$index, record$spec,
-          updates = record$spec$post_updates
+          updates = record$spec$deferred_output_actions
+        )
+        output_index = .sparse_run_postsim(state, output_index, record$spec)
+      } else if (length(record$variables)) {
+        formulas = record$spec$ordinary_output_formulas
+        required = sparse_required_formula_names(
+          list(), formulas, additional = record$variables
+        )
+        required = setdiff(required, record$spec$required_formula_names)
+        sparse_apply_updates(
+          state, record$index, record$spec, updates = Filter(function(update) {
+            update$target$name %in% required
+          }, record$spec$deferred_output_actions)
         )
       }
     })
@@ -727,7 +765,7 @@ sparse_make_state = function(data) {
                      !is.null(record$variables) ||
                      !is.null(record$dimensions)) {
         sparse_project_outputs(
-          state, record$index, record$variables, record$dimensions,
+          state, output_index, record$variables, record$dimensions,
           if (record$output == "compact") record$solution else NULL,
           memory_budget = record$memory_budget, spec = record$spec
         )
@@ -825,22 +863,41 @@ sparse_make_state = function(data) {
   )
   model$loadedEngine = working$loadedEngine
   model$.postsimRecord = list()
+  model$sparseState$.accepted_simulation = TRUE
   invisible(model)
 }
+.sparse_setup_formula = function(formula, bindings) {
+  data = as.list(bindings, all.names = TRUE)
+  set_names = .tablo_sets_for_expressions(formula$domains,
+                                          .sparse_update_expressions(formula))
+  index = list(sets = .tablo_index_sets(data, set_names))
+  state = sparse_make_state(data)
+  sparse_apply_updates(state, index, list(), updates = list(formula))
+  target = formula$target$name
+  assign(target, sparse_state_data(state)[[target]], envir = bindings)
+  invisible(NULL)
+}
+
 sparse_process_tablo = function(tabloPath) {
   statements = tabloToStatements(tabloPath)
   sparse_spec = sparse_compile_spec(statements)
-  # The sparse update evaluator initializes formula targets after indexing.
-  # Keeping formulas out of the legacy skeleton avoids materializing large
-  # derived arrays through the old vectorized generator.
+  # Run initialization formulas alongside reads so each sees all prior
+  # assignments, including values used to populate subsequent sets.
+  setup_statements = statements
+  for (formula in sparse_spec$formula_initialization_updates) {
+    setup_statements[[formula$statement_id]]$setup_formula = formula
+  }
   skeleton_statements = Filter(function(statement) {
-    statement$class %in% c("set", "coefficient", "read") &&
+    if (isTRUE(statement$postsim)) return(FALSE)
+    if (!is.null(statement$setup_formula)) return(TRUE)
+    (statement$class %in% c("set", "coefficient", "mapping", "read") ||
+      (statement$class == "assertion" && !isTRUE(statement$postsim))) &&
       !grepl("^mapping\\s", statement$parsed$equation,
              ignore.case = TRUE)
-  }, statements)
+  }, setup_statements)
   base_generator = generateSkeleton(skeleton_statements)
   mapping_statements = Filter(function(statement) {
-    statement$class == "formula" &&
+    statement$class == "formula" && !isTRUE(statement$postsim) &&
       grepl("\\$pos", statement$parsed$equation, ignore.case = TRUE)
   }, statements)
   generator = function(input_data) {
@@ -896,7 +953,7 @@ sparse_process_tablo = function(tabloPath) {
     equationCoefficientMatrixGenerator = gem,
     equationCoefficientGenerator = gec,
     generateVariables = gev,
-    generateUpdates = function(data) data,
+    generateUpdates = function(data, phase = "all") data,
     generateEquationLevelValues = geq,
     variables = sparse_spec$variable_names,
     changeVariables = sparse_spec$variable_names[change],
@@ -906,7 +963,10 @@ sparse_process_tablo = function(tabloPath) {
 }
 
 .legacy_label_key = function(labels) {
-  gsub("[\\\"'[:space:]]", "", as.character(labels))
+  vapply(labels, function(label) {
+    ref = sparse_parse_label(label)
+    paste0(ref$name, "[", paste(encodeString(ref$indices, quote = '"'), collapse = ","), "]")
+  }, "", USE.NAMES = FALSE)
 }
 
 legacy_resolve_model_labels = function(data, labels, role = "Model") {
@@ -981,45 +1041,37 @@ legacy_apply_labeled_values = function(data, values) {
   data
 }
 
-legacy_shocks_from_explicit = function(model) {
+legacy_resolve_shocks = function(model) {
   explicit = model$explicitShocks
-  if (is.null(explicit) || !length(explicit$labels)) return(numeric())
-  resolved = legacy_resolve_model_labels(
-    model$data, explicit$labels, "Shock"
-  )
-  inferred = resolved$variable_names
+  if (!length(explicit)) {
+    pieces = lapply(names(model$variableValues), function(name) {
+      toVector(model$variableValues[[name]], name)
+    })
+    explicit = sparse_normalize_shocks(do.call(c, pieces))
+  }
+  inferred = if (length(explicit$labels)) {
+    legacy_resolve_model_labels(model$data, explicit$labels, "Shock")$variable_names
+  } else character()
   closure = unique(tolower(c(model$closure, inferred)))
-  pieces = list()
-  for (variable in closure) {
-    values = model$variableValues[[variable]]
-    if (is.null(values)) values = model$data[[variable]]
-    if (is.null(values)) next
-    piece = toVector(values, variable)
-    piece[] = 0
-    pieces[[length(pieces) + 1L]] = piece
-  }
-  shocks = if (length(pieces)) do.call(c, pieces) else numeric()
-  if (!length(shocks)) {
-    shocks = setNames(numeric(), character())
-  }
+  declared = as.character(model$data$variables)
+  owners = tolower(sub("\\[.*$", "", declared))
+  labels = as.character(unlist(lapply(closure, function(variable) {
+    declared[owners == variable]
+  }), use.names = FALSE))
+  shocks = setNames(numeric(length(labels)), labels)
   explicit_keys = .legacy_label_key(explicit$labels)
   unique_keys = unique(explicit_keys)
   explicit_values = vapply(unique_keys, function(value) {
     sum(explicit$values[explicit_keys == value])
   }, numeric(1))
-  explicit_labels = explicit$labels[match(unique_keys, explicit_keys)]
   keep = !is.na(explicit_values) & explicit_values != 0
-  explicit_values = explicit_values[keep]
-  explicit_labels = explicit_labels[keep]
-  positions = match(unique_keys[keep], .legacy_label_key(names(shocks)))
+  positions = match(unique_keys[keep], .legacy_label_key(labels))
   if (anyNA(positions)) {
     stop("Resolved shock labels are absent from legacy closure storage",
          call. = FALSE)
   }
-  for (i in seq_along(explicit_labels)) {
-    shocks[[positions[[i]]]] = explicit_values[[i]]
-  }
-  shocks[!is.na(shocks)]
+  shocks[positions] = explicit_values[keep]
+  shocks
 }
 
 sparse_normalize_shocks = function(shocks) {
@@ -1037,6 +1089,9 @@ sparse_normalize_shocks = function(shocks) {
       stop("Sparse shocks must be a named numeric vector", call. = FALSE)
     }
   }
+  if (any(is.infinite(values) | is.nan(values))) {
+    stop("Shock values must be finite numbers or NA", call. = FALSE)
+  }
   keep = !is.na(values) & values != 0 & !is.na(labels) & nzchar(labels)
   labels = labels[keep]
   values = values[keep]
@@ -1047,7 +1102,10 @@ sparse_normalize_shocks = function(shocks) {
   values = vapply(unique_labels, function(label) {
     sum(values[labels == label])
   }, numeric(1))
-  keep = !is.na(values) & values != 0
+  if (any(!is.finite(values))) {
+    stop("Combined shock values must be finite", call. = FALSE)
+  }
+  keep = values != 0
   list(labels = unique_labels[keep], values = values[keep])
 }
 
@@ -1083,6 +1141,16 @@ sparse_set_closure_state = function(model, exogenous_variables) {
     )
   }
 
+  retired_variables = setdiff(model$closure, exogenous_variables)
+  explicit = model$explicitShocks
+  if (length(retired_variables) && length(explicit$labels)) {
+    shock_variables = tolower(sub("\\[.*$", "", trimws(explicit$labels)))
+    keep = !shock_variables %in% retired_variables
+    if (any(!keep)) {
+      sparse_set_shocks_state(model, list(labels = explicit$labels[keep],
+                                         values = explicit$values[keep]))
+    }
+  }
   model$closure = exogenous_variables
   if (has_sparse_index) model$sparseIndex = replacement_index
   invisible(model)
@@ -1112,10 +1180,6 @@ sparse_ref_value = function(expr, state, bindings, index) {
   if (is.name(expr) && !is.null(bindings[[as.character(expr)]])) {
     return(bindings[[as.character(expr)]])
   }
-  if (is.character(expr) && length(expr) == 1L &&
-      !is.null(bindings[[expr]])) {
-    return(bindings[[expr]])
-  }
   if (!is.language(expr) && length(expr) == 1L) return(expr)
   sparse_eval_expr(expr, state, bindings, index)
 }
@@ -1127,6 +1191,11 @@ sparse_data_linear_index = function(ref, state, bindings, index) {
     stop(sprintf("Data array %s is missing", ref$name), call. = FALSE)
   }
   dims = dim(array)
+  dim_names = dimnames(array)
+  if (is.null(dims) && !is.null(names(array))) {
+    dims = length(array)
+    dim_names = list(names(array))
+  }
   if (is.null(dims) || !length(ref$indices)) return(1L)
   if (length(ref$indices) != length(dims)) {
     stop(sprintf("Data array %s expects %s indices, got %s",
@@ -1134,7 +1203,6 @@ sparse_data_linear_index = function(ref, state, bindings, index) {
          call. = FALSE)
   }
   positions = integer(length(dims))
-  dim_names = dimnames(array)
   for (d in seq_along(dims)) {
     value = sparse_ref_value(ref$indices[[d]], state, bindings, index)
     source_set = if (is.name(ref$indices[[d]])) {
@@ -1151,26 +1219,9 @@ sparse_data_linear_index = function(ref, state, bindings, index) {
         target_set = index$variables[[data_id]]$sets[[d]]
       }
     }
-    if (!is.null(source_set) && !is.null(target_set) &&
-        !identical(source_set, target_set) &&
-        !is.null(index$sets[[source_set]]) &&
-        is.numeric(value) && length(value) == 1L && !is.na(value) &&
-        value >= 1L && value <= length(index$sets[[source_set]]$values)) {
-      value = index$sets[[source_set]]$values[[as.integer(value)]]
-    }
-    if (is.numeric(value) && length(value) == 1L &&
-        !is.na(value) && value == as.integer(value) &&
-        value >= 1L && value <= dims[[d]]) {
-      positions[[d]] = as.integer(value)
-    } else if (!is.null(dim_names) && !is.null(dim_names[[d]])) {
-      positions[[d]] = match(as.character(value), dim_names[[d]])
-    } else {
-      positions[[d]] = sparse_position_for_label(
-        as.character(value),
-        if (d <= length(index$sets)) names(index$sets)[[d]] else "",
-        index
-      )
-    }
+    positions[[d]] = sparse_vectorized_positions(
+      value, dims[[d]], dim_names[[d]], target_set, source_set, index, 1L
+    )
     if (is.na(positions[[d]]) || positions[[d]] < 1L ||
         positions[[d]] > dims[[d]]) {
       stop(sprintf("Cannot resolve data index %s[%s]", ref$name, d),
@@ -1193,9 +1244,6 @@ sparse_global_for_ref = function(ref, state, bindings, index) {
          call. = FALSE)
   }
   variable = index$variables[[id]]
-  if (!length(variable$sets)) {
-    return(as.integer(variable$global_start))
-  }
   if (length(ref$indices) != length(variable$sets)) {
     stop(sprintf("Variable %s expects %s indices, got %s",
                  ref$name, length(variable$sets), length(ref$indices)),
@@ -1220,9 +1268,13 @@ sparse_global_for_ref = function(ref, state, bindings, index) {
         value >= 1L && value <= length(set$values)) {
       positions[[d]] = as.integer(value)
     } else {
-      positions[[d]] = sparse_position_for_label(
-        as.character(value), set_name, index
-      )
+      positions[[d]] = match(as.character(value), set$values)
+      if (is.na(positions[[d]]) && length(ref$positions)) {
+        ordinal = ref$positions[[d]]
+        if (!is.na(ordinal) && ordinal >= 1L && ordinal <= length(set$values)) {
+          positions[[d]] = ordinal
+        }
+      }
     }
     if (is.na(positions[[d]])) {
       stop(sprintf("Cannot resolve index %s of %s",
@@ -1239,9 +1291,10 @@ sparse_global_for_ref = function(ref, state, bindings, index) {
   as.integer(variable$global_start + local - 1L)
 }
 
-sparse_set_data_ref = function(ref, state, bindings, index, value) {
+sparse_set_data_ref = function(ref, state, bindings, index, value,
+                               source = state) {
   data = sparse_state_data(state)
-  linear = sparse_data_linear_index(ref, state, bindings, index)
+  linear = sparse_data_linear_index(ref, source, bindings, index)
   array = data[[ref$name]]
   array[[linear]] = as.numeric(value)[1L]
   data[[ref$name]] = array
@@ -1258,9 +1311,9 @@ sparse_initialize_update_target = function(update, state, index) {
     dimensions = vapply(domains, function(domain) {
       length(index$sets[[domain$set]]$values)
     }, integer(1))
-    dim_names = lapply(domains, function(domain) {
+    dim_names = setNames(lapply(domains, function(domain) {
       index$sets[[domain$set]]$values
-    })
+    }), vapply(domains, function(domain) domain$set, ""))
     data[[name]] = array(
       NA_real_, dim = dimensions, dimnames = dim_names
     )
@@ -1307,7 +1360,7 @@ sparse_endogenous_labels = function(index) {
   labels
 }
 
-sparse_shocks_from_variable_values = function(model, state, index) {
+sparse_shocks_from_variable_values = function(model, index) {
   values_list = model$variableValues
   if (is.null(values_list) || !length(values_list)) {
     return(sparse_normalize_shocks(NULL))
@@ -1317,7 +1370,6 @@ sparse_shocks_from_variable_values = function(model, state, index) {
   for (variable in index$variables) {
     if (!isTRUE(variable$exogenous)) next
     array = values_list[[variable$name]]
-    if (is.null(array)) array = sparse_state_data(state)[[variable$name]]
     if (is.null(array)) next
     flat = as.numeric(array)
     positions = which(!is.na(flat) & flat != 0)
@@ -1332,16 +1384,13 @@ sparse_shocks_from_variable_values = function(model, state, index) {
 
 sparse_resolve_shocks = function(model, state, index) {
   explicit = model$explicitShocks
-  if (is.null(explicit) || !length(explicit$labels)) {
-    explicit = sparse_shocks_from_variable_values(model, state, index)
-  }
-  if (!length(explicit$labels)) {
-    return(list(positions = integer(), values = numeric(),
-                labels = character()))
+  if (!length(explicit)) {
+    explicit = sparse_shocks_from_variable_values(model, index)
   }
   positions = integer(length(explicit$labels))
+  ordinary = logical(length(explicit$labels))
   for (i in seq_along(explicit$labels)) {
-    ref = sparse_parse_label(explicit$labels[[i]])
+    ref = sparse_parse_label(explicit$labels[[i]], include_positions = TRUE)
     id = index$variable_by_name[[ref$name]]
     if (is.null(id)) {
       stop(sprintf("Shock references unknown variable %s", ref$name),
@@ -1353,16 +1402,19 @@ sparse_resolve_shocks = function(model, state, index) {
                    ref$name), call. = FALSE)
     }
     positions[[i]] = sparse_global_for_ref(ref, state, list(), index)
+    ordinary[[i]] = isTRUE(variable$change)
   }
   unique_positions = unique(positions)
   values = vapply(unique_positions, function(position) {
     sum(explicit$values[positions == position])
   }, numeric(1))
   keep = !is.na(values) & values != 0
+  first = match(unique_positions, positions)[keep]
   list(
     positions = as.integer(unique_positions[keep]),
     values = values[keep],
-    labels = explicit$labels[match(unique_positions, positions)][keep]
+    labels = explicit$labels[first],
+    ordinary = ordinary[first]
   )
 }
 
@@ -1468,25 +1520,23 @@ sparse_emit_system_scalar = function(state, index, shocks) {
           sparse_for_each_sum(
             term$sums, state, index, bindings,
             callback = function(sum_bindings) {
-              guard_ok = TRUE
-              if (length(term$guards)) {
-                guard_ok = all(vapply(term$guards, function(guard) {
-                  isTRUE(as.logical(sparse_eval_expr(
-                    guard, state, sum_bindings, index
-                  )))
-                }, logical(1)))
+              for (guard in term$guards) {
+                valid = .tablo_condition(
+                  sparse_eval_expr(guard, state, sum_bindings, index),
+                  paste("Equation", equation$name)
+                )
+                if (!valid) return(invisible(NULL))
               }
-              value = if (guard_ok) sparse_eval_expr(
+              value = sparse_eval_expr(
                 term$coefficient, state, sum_bindings, index
-              ) else 0
-              if (guard_ok && (length(value) != 1L ||
-                               !is.finite(value[[1L]]))) {
+              )
+              if (length(value) != 1L || !is.finite(value[[1L]])) {
                 stop(sprintf(
                   "Sparse coefficient for %s -> %s is not a finite scalar",
                   equation$name, term$ref$name
                 ), call. = FALSE)
               }
-              value = if (guard_ok) as.numeric(value[[1L]]) else 0
+              value = as.numeric(value[[1L]])
               ref_position = sparse_global_for_ref(
                 term$ref, state, sum_bindings, index
               )
@@ -1550,7 +1600,7 @@ sparse_vectorized_expr_supported = function(expr) {
   supported = c(
     "[", "(", "sum", "setpos", "isin", "ifelse", "!", "+", "-", "*", "/", "^",
     "==", "!=", "<", ">", "<=", ">=", "&", "|",
-    "exp", "loge", "log", "sqrt", "abs"
+    "exp", "loge", "log", "sqrt", "abs", ".tablo_divide", ".tablo_mapping_member"
   )
   if (!(op %in% supported) &&
       (!grepl("^[A-Za-z][A-Za-z0-9_.]*$", op) || length(expr) < 2L)) {
@@ -1583,13 +1633,59 @@ sparse_vectorized_bindings = function(domains, index) {
   list(bindings = bindings, n = n)
 }
 
+.check_tablo_assertions = function(assertions, state, index = NULL,
+                                   phase = "step") {
+  if (!length(assertions)) return(invisible(NULL))
+  for (assertion in assertions) {
+    check = switch(
+      phase,
+      source = !isTRUE(assertion$postsim),
+      initial = isTRUE(assertion$initial) && !isTRUE(assertion$postsim),
+      step = !isTRUE(assertion$initial) && !isTRUE(assertion$postsim),
+      postsim = isTRUE(assertion$postsim)
+    )
+    if (!check) next
+    label = if (nzchar(assertion$label)) assertion$label else
+      deparse1(assertion$expression)
+    context = sprintf('TABLO assertion "%s"', label)
+    assertion_index = index
+    if (is.null(assertion_index)) {
+      set_names = .tablo_sets_for_expressions(
+        assertion$domains, .tablo_assertion_expressions(assertion)
+      )
+      assertion_index = list(
+        sets = .tablo_index_sets(sparse_state_data(state), set_names)
+      )
+    }
+
+    if (any(vapply(assertion$domains, function(domain) {
+      !is.null(domain$predicate)
+    }, logical(1)))) {
+      sparse_for_each_domain(
+        assertion$domains, state, assertion_index, callback = function(bindings) {
+          value = sparse_eval_expr(assertion$expression, state, bindings,
+                                  assertion_index)
+          if (!isTRUE(.tablo_condition(value, context))) {
+            stop(sprintf("%s failed", context), call. = FALSE)
+          }
+        }
+      )
+    } else {
+      domain = sparse_vectorized_bindings(assertion$domains, assertion_index)
+      value = sparse_eval_expr_vectorized(
+        assertion$expression, state, domain$bindings, assertion_index, domain$n
+      )
+      if (length(value) != domain$n || any(!.tablo_condition(value, context))) {
+        stop(sprintf("%s failed", context), call. = FALSE)
+      }
+    }
+  }
+  invisible(NULL)
+}
+
 sparse_vectorized_index_value = function(expr, bindings, state, index, n) {
   if (is.name(expr) && !is.null(bindings[[as.character(expr)]])) {
     return(rep(bindings[[as.character(expr)]], length.out = n))
-  }
-  if (is.character(expr) && length(expr) == 1L &&
-      !is.null(bindings[[expr]])) {
-    return(rep(bindings[[expr]], length.out = n))
   }
   if (!is.language(expr)) return(rep(expr, length.out = n))
   sparse_eval_expr_vectorized(expr, state, bindings, index, n)
@@ -1599,37 +1695,31 @@ sparse_vectorized_positions = function(value, dimension, dim_names = NULL,
                                        set_name = NULL, source_set = NULL,
                                        index, n) {
   value = rep(value, length.out = n)
-  if (!is.null(source_set) && !is.null(set_name) &&
-      !identical(source_set, set_name) &&
-      !is.null(index$sets[[source_set]]) &&
-      !is.null(index$sets[[set_name]])) {
+  lookup = dim_names
+  if (is.null(lookup) && !is.null(set_name)) {
+    lookup = index$sets[[set_name]]$values
+  }
+  if (is.numeric(value) && !is.null(source_set) &&
+      !identical(source_set, set_name) && !is.null(lookup)) {
     source_values = index$sets[[source_set]]$values
-    source_numeric = suppressWarnings(as.numeric(value))
     source_positions = suppressWarnings(as.integer(value))
     source_valid = !is.na(source_positions) &
-      !is.na(source_numeric) & source_numeric == source_positions &
+      value == source_positions &
       source_positions >= 1L & source_positions <= length(source_values)
-    if (any(source_valid)) {
-      value[source_valid] = source_values[source_positions[source_valid]]
-    }
+    source_positions[!source_valid] = NA_integer_
+    value = source_values[source_positions]
   }
-  numeric_value = suppressWarnings(as.numeric(value))
-  positions = suppressWarnings(as.integer(value))
-  valid = !is.na(positions) & !is.na(numeric_value) &
-    numeric_value == positions &
-    positions >= 1L & positions <= dimension
+  positions = rep(NA_integer_, n)
+  valid = rep(FALSE, n)
+  if (is.numeric(value)) {
+    positions = suppressWarnings(as.integer(value))
+    valid = !is.na(positions) & value == positions &
+      positions >= 1L & positions <= dimension
+  }
   if (any(!valid)) {
-    lookup = NULL
-    if (!is.null(dim_names)) {
-      lookup = dim_names
-    } else if (!is.null(set_name) && !is.null(index$sets[[set_name]])) {
-      lookup = index$sets[[set_name]]$values
-    }
-    if (!is.null(lookup)) {
-      positions[!valid] = match(as.character(value[!valid]), lookup)
-    }
+    positions[!valid] = match(as.character(value[!valid]), lookup)
   }
-  as.integer(positions)
+  positions
 }
 
 sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
@@ -1645,7 +1735,9 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
       return(rep(bindings[[name]], length.out = n))
     }
     data = if (!is.null(state)) sparse_state_data(state)[[tolower(name)]] else NULL
-    if (is.null(data)) return(rep(name, n))
+    if (is.null(data)) {
+      stop(sprintf("Undefined TABLO name '%s'", name), call. = FALSE)
+    }
     data = sparse_implicit_exogenous_zero(data, name, index)
     return(rep(as.numeric(data), length.out = n))
   }
@@ -1654,7 +1746,8 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
 
   op = tolower(as.character(expr[[1]]))
   if (!(op %in% c(
-    "[", "(", "sum", "setpos", "isin", "ifelse", "!",
+    "[", "(", "sum", "setpos", "isin", "ifelse", "!", ".tablo_divide",
+    ".tablo_mapping_member",
     "+", "-", "*", "/", "^", "==", "!=", "<", ">",
     "<=", ">=", "&", "|", "exp", "loge", "log", "sqrt", "abs"
   )) && !is.null(sparse_state_data(state)[[op]])) {
@@ -1671,6 +1764,11 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
       stop(sprintf("Data array %s is missing", ref$name), call. = FALSE)
     }
     dims = dim(data)
+    data_dim_names = dimnames(data)
+    if (is.null(dims) && !is.null(names(data))) {
+      dims = length(data)
+      data_dim_names = list(names(data))
+    }
     if (is.null(dims) || !length(ref$indices)) {
       data = sparse_implicit_exogenous_zero(data, ref$name, index)
       return(rep(as.numeric(data), length.out = n))
@@ -1680,11 +1778,9 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
                    ref$name, length(dims), length(ref$indices)),
            call. = FALSE)
     }
-    data_dim_names = dimnames(data)
     positions = lapply(seq_along(dims), function(d) {
-      value = sparse_vectorized_index_value(
-        ref$indices[[d]], bindings, state, index, n
-      )
+      item = ref$indices[[d]]
+      value = sparse_vectorized_index_value(item, bindings, state, index, n)
       dim_names = if (!is.null(data_dim_names) &&
                      d <= length(data_dim_names)) {
         data_dim_names[[d]]
@@ -1694,7 +1790,9 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
                      d <= length(names(data_dim_names))) {
         names(data_dim_names)[[d]]
       } else NULL
-      source_set = bindings[[paste0(".set:", as.character(ref$indices[[d]]))]]
+      source_set = if (is.name(item)) {
+        bindings[[paste0(".set:", as.character(item))]]
+      } else NULL
       sparse_vectorized_positions(
         value, dims[[d]], dim_names, set_name, source_set, index, n
       )
@@ -1715,26 +1813,8 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
   }
 
 
-  if (op == "setpos" && length(expr) >= 2L) {
-    value = sparse_vectorized_index_value(
-      expr[[2]], bindings, state, index, n
-    )
-    source_name = bindings[[paste0(".set:", as.character(expr[[2]]))]]
-    if (is.numeric(value) && !is.null(source_name) &&
-        !is.null(index$sets[[source_name]])) {
-      source_values = index$sets[[source_name]]$values
-      labels = source_values[as.integer(value)]
-      result = rep(NA_real_, n)
-      candidates = names(index$sets)
-      candidates = c(setdiff(candidates, source_name), source_name)
-      for (candidate in candidates) {
-        positions = match(labels, index$sets[[candidate]]$values)
-        take = is.na(result) & !is.na(positions)
-        result[take] = positions[take]
-      }
-      return(result)
-    }
-    return(as.numeric(value))
+  if (op == "setpos") {
+    return(.sparse_set_position(expr, state, bindings, index, n))
   }
 
   if (op == "isin" && length(expr) >= 3L) {
@@ -1805,14 +1885,32 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
   }
 
   if (op == "ifelse") {
-    condition = sparse_eval_expr_vectorized(
-      expr[[2]], state, bindings, index, n
-    )
-    yes = sparse_eval_expr_vectorized(expr[[3]], state, bindings, index, n)
-    no = if (length(expr) >= 4L) {
-      sparse_eval_expr_vectorized(expr[[4]], state, bindings, index, n)
+    condition = rep_len(sparse_eval_expr_vectorized(
+      expr[[2L]], state, bindings, index, n
+    ), n)
+    yes = which(condition)
+    no = which(!condition)
+    result = rep(NA_real_, n)
+    result[yes] = sparse_eval_selected(expr[[3L]], state, bindings, index, yes, n)
+    result[no] = if (length(expr) >= 4L) {
+      sparse_eval_selected(expr[[4L]], state, bindings, index, no, n)
     } else 0
-    return(ifelse(condition, yes, no))
+    return(result)
+  }
+
+  if (op == ".tablo_divide") {
+    return(.tablo_divide(
+      sparse_eval_expr_vectorized(expr[[2L]], state, bindings, index, n),
+      sparse_eval_expr_vectorized(expr[[3L]], state, bindings, index, n),
+      if (!is.null(expr[[4L]])) sparse_eval_expr(expr[[4L]], state, bindings, index),
+      if (!is.null(expr[[5L]])) sparse_eval_expr(expr[[5L]], state, bindings, index)
+    ))
+  }
+  if (op == ".tablo_mapping_member") {
+    return(.tablo_mapping_member(
+      sparse_eval_expr_vectorized(expr[[2L]], state, bindings, index, n),
+      sparse_state_data(state)[[as.character(expr[[3L]])]]
+    ))
   }
 
   if (op == "!") {
@@ -1823,11 +1921,15 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
 
   if (op %in% c("+", "-", "*", "/", "^", "==", "!=", "<", ">",
                 "<=", ">=", "&", "|")) {
-    args = lapply(as.list(expr)[-1L], sparse_eval_expr_vectorized,
+    operands = as.list(expr)[-1L]
+    args = lapply(operands, sparse_eval_expr_vectorized,
                   state = state, bindings = bindings, index = index, n = n)
+    if (op %in% c("==", "!=")) {
+      return(.sparse_compare_indices(op, operands, args, bindings, index))
+    }
     if (op == "-" && length(args) == 1L) return(-args[[1]])
     if (op == "/" && length(args) == 2L) {
-      return(ifelse(args[[2]] == 0, 0, args[[1]] / args[[2]]))
+      return(.tablo_divide(args[[1]], args[[2]]))
     }
     return(do.call(op, args))
   }
@@ -1844,6 +1946,16 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
        call. = FALSE)
 }
 
+sparse_eval_selected = function(expr, state, bindings, index, selected, n) {
+  if (!length(selected)) return(numeric())
+  if (length(selected) != n) {
+    for (name in names(bindings)) {
+      if (!startsWith(name, ".set:")) bindings[[name]] = bindings[[name]][selected]
+    }
+  }
+  sparse_eval_expr_vectorized(expr, state, bindings, index, length(selected))
+}
+
 sparse_vectorized_ref_positions = function(ref, bindings, state, index, n) {
   id = index$variable_by_name[[ref$name]]
   if (is.null(id)) {
@@ -1858,13 +1970,14 @@ sparse_vectorized_ref_positions = function(ref, bindings, state, index, n) {
          call. = FALSE)
   }
   positions = lapply(seq_along(variable$sets), function(d) {
-    value = sparse_vectorized_index_value(
-      ref$indices[[d]], bindings, state, index, n
-    )
+    item = ref$indices[[d]]
+    value = sparse_vectorized_index_value(item, bindings, state, index, n)
+    source_set = if (is.name(item)) {
+      bindings[[paste0(".set:", as.character(item))]]
+    } else NULL
     sparse_vectorized_positions(
       value, variable$lengths[[d]], set_name = variable$sets[[d]],
-      source_set = bindings[[paste0(".set:",
-                                      as.character(ref$indices[[d]]))]],
+      source_set = source_set,
       index = index, n = n
     )
   })
@@ -1948,21 +2061,22 @@ sparse_emit_system_vectorized = function(state, index, shocks) {
       } else {
         seq.int(equation$row_start, equation$row_end)
       }
-      value = sparse_eval_expr_vectorized(
-        term$coefficient, state, bindings, index, n
-      )
-      value = rep(value, length.out = n)
       guard_ok = rep(TRUE, n)
-      if (length(term$guards)) {
-        for (guard in term$guards) {
-          valid = as.logical(sparse_eval_expr_vectorized(
-            guard, state, bindings, index, n
-          ))
-          valid = rep(valid, length.out = n)
-          valid[is.na(valid)] = FALSE
-          guard_ok = guard_ok & valid
-        }
-        value[!guard_ok] = 0
+      for (guard in term$guards) {
+        active = which(guard_ok)
+        context = paste("Equation", equation$name)
+        guard_ok[active] = .tablo_condition(
+          sparse_eval_selected(guard, state, bindings, index, active, n), context
+        )
+      }
+      active = which(guard_ok)
+      value = sparse_eval_selected(
+        term$coefficient, state, bindings, index, active, n
+      )
+      if (length(active) != n) {
+        active_values = value
+        value = numeric(n)
+        value[active] = active_values
       }
       invalid = guard_ok & !is.finite(value)
       if (any(invalid)) {
@@ -2075,6 +2189,8 @@ sparse_lhs_column_order = function(index, state) {
         equation$terms[1L]
       } else list()
     }
+    # A SUM's index is bound while emitting its terms, not by the equation row.
+    candidates = Filter(function(term) !length(term$sums), candidates)
     if (!length(candidates)) next
     vectorized = sparse_vectorized_bindings(equation$domains, index)
     mapped = lapply(candidates, function(term) {
@@ -2126,18 +2242,14 @@ sparse_as_sparsem_csr = function(A) {
   if (!requireNamespace("SparseM", quietly = TRUE)) {
     stop("backend='SparseM' requires the SparseM package", call. = FALSE)
   }
-  entries = Matrix::summary(A)
-  keep = !is.na(entries$x) & entries$x != 0
-  entries$i = as.integer(entries$i[keep])
-  entries$j = as.integer(entries$j[keep])
-  entries$x = as.numeric(entries$x[keep])
-  counts = tabulate(entries$i, nbins = nrow(A))
+  general = methods::as(methods::as(Matrix::drop0(A), "dMatrix"), "generalMatrix")
+  rows = methods::as(general, "RsparseMatrix")
   methods::new(
     "matrix.csr",
-    ra = entries$x,
-    ja = entries$j,
-    ia = as.integer(c(1L, 1L + cumsum(counts))),
-    dimension = as.integer(dim(A))
+    ra = rows@x,
+    ja = rows@j + 1L,
+    ia = rows@p + 1L,
+    dimension = dim(rows)
   )
 }
 solve_sparse_system = function(A, rhs, backend = "Matrix",
@@ -2159,7 +2271,6 @@ solve_sparse_system = function(A, rhs, backend = "Matrix",
   if (backend == "Matrix") {
     .identity_guard_old_options("tabloToR.sparse.lu_order")
   }
-  if (!any(rhs != 0)) return(numeric(ncol(A)))
   if (backend == "Matrix") {
     lu_order = getOption("GEModelR.sparse.lu_order", 3L)
     lu_order = suppressWarnings(as.integer(lu_order)[1L])
@@ -2196,6 +2307,12 @@ solve_sparse_system = function(A, rhs, backend = "Matrix",
       reduced$A, reduced$rhs
     )
   } else {
+    if (!Matrix::isSymmetric(reduced$A, tol = 0, check.attributes = FALSE)) {
+      stop(paste(
+        "The SparseM compatibility backend requires a symmetric positive-definite coefficient matrix.",
+        "Use backend = 'Matrix' for general TABLO systems."
+      ), call. = FALSE)
+    }
     csr = sparse_as_sparsem_csr(reduced$A)
     reduced_solution = as.numeric(SparseM::solve(csr, reduced$rhs))
   }
@@ -2528,27 +2645,80 @@ sparse_apply_shocks = function(state, index, shocks) {
   invisible(NULL)
 }
 
+sparse_clear_omitted_shocks = function(state, index, shocks) {
+  data = sparse_state_data(state)
+  for (variable in index$variables) {
+    if (!isTRUE(variable$exogenous)) next
+    values = data[[variable$name]]
+    previous = which(values != 0)
+    positions = variable$global_start + previous - 1L
+    omitted = previous[!positions %in% shocks$positions]
+    if (length(omitted)) {
+      values[omitted] = 0
+      data[[variable$name]] = values
+    }
+  }
+  state$data = data
+  invisible(NULL)
+}
+
 sparse_apply_updates = function(state, index, spec, updates = NULL) {
   if (is.null(spec)) return(invisible(NULL))
   if (is.null(updates)) updates = spec$updates
   if (!length(updates)) return(invisible(NULL))
-  for (update_id in seq_along(updates)) {
+  is_update = vapply(updates, function(update) update$class == "update",
+                     logical(1))
+  has_reloads = any(vapply(updates, function(update) {
+    update$class %in% c("reload_read", "reload_formula")
+  }, logical(1)))
+  previous = if (has_reloads) sparse_state_data(state)
+  update_order = c(which(!is_update), which(is_update))
+  pending = NULL
+  for (update_id in update_order) {
     update = updates[[update_id]]
-    sparse_initialize_update_target(update, state, index)
+    if (update$class == "assertion") {
+      .check_tablo_assertions(list(update), state, index)
+      next
+    }
+    if (update$class == "reload_read") {
+      name = update$target$name
+      bindings = list2env(state$data, parent = environment(sparse_apply_updates))
+      state$data[[name]] = .tablo_read_coefficient(
+        state$data[[name]], update$read, bindings, previous[[name]]
+      )
+      next
+    }
+    source = if (update$class == "reload_formula") previous else state
+    output = state
+    if (is_update[[update_id]]) {
+      # Stage writes separately so every UPDATE sees the same inputs.
+      if (is.null(pending)) pending = sparse_make_state(sparse_state_data(state))
+      output = pending
+    }
+    sparse_initialize_update_target(update, output, index)
     vectorized = tryCatch(
-      sparse_apply_update_vectorized(update, state, index),
+      sparse_apply_update_vectorized(update, output, index, source = source),
       error = function(error) FALSE
     )
     result = if (isTRUE(vectorized)) {
       NULL
     } else tryCatch({
       sparse_for_each_domain(
-        update$domains, state, index, callback = function(bindings) {
+        update$domains, source, index, callback = function(bindings) {
           value = sparse_eval_expr(
-            update$expression, state, bindings, index
+            update$expression, source, bindings, index
           )
+          if (is_update[[update_id]]) {
+            value = .tablo_finite_update(value, update$target$name)
+          } else if (!is.null(update$mapping) && update$class == "formula") {
+            value = .tablo_mapping_values(
+              value, sparse_state_data(source)[[update$mapping$to]], update$mapping
+            )
+          } else if (isTRUE(update$integer) && update$class == "formula") {
+            value = .tablo_integer_formula(value, update$target$name)
+          }
           sparse_set_data_ref(
-            update$target, state, bindings, index, value
+            update$target, output, bindings, index, value, source = source
           )
         }
       )
@@ -2561,6 +2731,7 @@ sparse_apply_updates = function(state, index, spec, updates = NULL) {
       ), call. = FALSE)
     }
   }
+  if (!is.null(pending)) state$data = sparse_state_data(pending)
   invisible(NULL)
 }
 
@@ -2588,7 +2759,8 @@ sparse_restore_checkpoint = function(state, checkpoint) {
   invisible(NULL)
 }
 
-sparse_apply_update_vectorized = function(update, state, index) {
+sparse_apply_update_vectorized = function(update, state, index,
+                                            source = state) {
   domains = update$domains
   if (!sparse_vectorized_expr_supported(update$expression)) return(FALSE)
   if (any(vapply(domains, function(domain) {
@@ -2605,21 +2777,30 @@ sparse_apply_update_vectorized = function(update, state, index) {
   } else integer()
   n = if (length(lengths)) as.numeric(prod(lengths)) else 1
   vectorized = sparse_vectorized_bindings(domains, index)
-  value = sparse_eval_expr_vectorized(
-    update$expression, state, vectorized$bindings, index, n
-  )
-  value = rep(as.numeric(value), length.out = n)
   active = rep(TRUE, n)
   for (domain in domains) {
     if (!is.null(domain$predicate)) {
-      predicate = sparse_eval_expr_vectorized(
-        domain$predicate, state, vectorized$bindings, index, n
-      )
-      predicate = rep(as.logical(predicate), length.out = n)
-      predicate[is.na(predicate)] = FALSE
-      active = active & predicate
+      selected = which(active)
+      active[selected] = .tablo_condition(sparse_eval_selected(
+        domain$predicate, source, vectorized$bindings, index, selected, n
+      ), paste("Domain", domain$index))
     }
   }
+  selected = which(active)
+  if (!length(selected)) return(TRUE)
+  value = sparse_eval_selected(
+    update$expression, source, vectorized$bindings, index, selected, n
+  )
+  if (identical(update$class, "update")) {
+    value = .tablo_finite_update(value, update$target$name)
+  } else if (!is.null(update$mapping) && update$class == "formula") {
+    value = .tablo_mapping_values(
+      value, sparse_state_data(source)[[update$mapping$to]], update$mapping
+    )
+  } else if (isTRUE(update$integer) && update$class == "formula") {
+    value = .tablo_integer_formula(value, update$target$name)
+  }
+  value = as.numeric(value)
 
   data = sparse_state_data(state)
   array = data[[update$target$name]]
@@ -2628,7 +2809,7 @@ sparse_apply_update_vectorized = function(update, state, index) {
   target_indices = update$target$indices
   if (!length(target_indices)) {
     if (length(array) != 1L) return(FALSE)
-    if (active[[1L]]) data[[update$target$name]] = value[[1L]]
+    data[[update$target$name]] = value[[1L]]
   } else {
     if (is.null(dimensions) ||
         length(dimensions) != length(target_indices)) return(FALSE)
@@ -2645,7 +2826,7 @@ sparse_apply_update_vectorized = function(update, state, index) {
       } else NULL
       sparse_vectorized_positions(
         sparse_vectorized_index_value(
-          item, vectorized$bindings, state, index, n
+          item, vectorized$bindings, source, index, n
         ),
         dimensions[[d]],
         if (!is.null(array_dim_names)) array_dim_names[[d]] else NULL,
@@ -2655,7 +2836,8 @@ sparse_apply_update_vectorized = function(update, state, index) {
         n
       )
     })
-    if (any(vapply(positions, anyNA, logical(1)))) return(FALSE)
+    if (any(vapply(positions, function(position) anyNA(position[selected]),
+                   logical(1)))) return(FALSE)
     target_linear = rep(1, n)
     target_stride = 1
     for (d in seq_along(positions)) {
@@ -2663,7 +2845,7 @@ sparse_apply_update_vectorized = function(update, state, index) {
         (positions[[d]] - 1) * target_stride
       target_stride = target_stride * dimensions[[d]]
     }
-    array[as.integer(target_linear[active])] = value[active]
+    array[as.integer(target_linear[selected])] = value
     data[[update$target$name]] = array
   }
   if (is.environment(state)) state$data = data
@@ -2698,24 +2880,22 @@ sparse_add_solution = function(accumulator, current, change_mask) {
 }
 
 sparse_substep_shocks = function(total, applied, denominator) {
-  if (!length(total$values)) return(total)
-  if (is.list(applied)) applied = applied$values
-  remaining = sparse_remaining_percent(total$values, applied)
-  list(
-    positions = total$positions,
-    values = remaining / denominator,
-    labels = total$labels
-  )
+  total$values = .remaining_shock_changes(
+    total$values, applied$values, total$ordinary
+  ) / denominator
+  total
 }
 
 sparse_advance_applied_shocks = function(applied, substep) {
-  if (!length(applied$values)) return(applied)
-  applied$values = sparse_compound_percent(applied$values, substep$values)
+  applied$values = .accumulate_shock_changes(
+    applied$values, substep$values, substep$ordinary
+  )
   applied
 }
 
 sparse_extrapolate_steps = function(step_results, steps) {
-  if (!length(step_results) || length(step_results) > 3L) {
+  if (!length(step_results) || length(step_results) > 3L ||
+      length(step_results) != length(steps)) {
     stop("Sparse solver supports one, two, or three Euler step counts",
          call. = FALSE)
   }
@@ -2724,19 +2904,17 @@ sparse_extrapolate_steps = function(step_results, steps) {
   }, logical(1)))) {
     stop("Sparse Euler step result contains non-finite values", call. = FALSE)
   }
-  result = if (length(step_results) == 1L) {
-    step_results[[1L]]
-  } else if (length(step_results) == 2L) {
-    (step_results[[1L]] * steps[[1L]] -
-       step_results[[2L]] * steps[[2L]]) /
-      (steps[[1L]] - steps[[2L]])
-  } else {
-    (step_results[[2L]] * steps[[2L]] -
-       step_results[[3L]] * steps[[3L]]) /
-      (steps[[2L]] - steps[[3L]])
+  if (length(steps) == 1L) return(step_results[[1L]])
+
+  weights = .tablo_euler_weights(steps)
+  anchor = step_results[[1L]]
+  differences = numeric(length(anchor))
+  for (i in seq_along(steps)[-1L]) {
+    differences = differences + (step_results[[i]] - anchor) * weights[[i]]
   }
+  result = anchor + differences
   if (any(!is.finite(result))) {
-    stop("Sparse extrapolation produced a non-finite candidate solution",
+    stop("TABLO extrapolation produced a non-finite candidate solution",
          call. = FALSE)
   }
   result
@@ -2761,7 +2939,9 @@ sparse_output_selector_error = function(argument, selector, cause, action) {
 sparse_validate_output_selectors = function(index, variables = NULL,
                                             dimensions = NULL,
                                             memory_budget = NULL,
-                                            state = NULL) {
+                                            state = NULL,
+                                            post_fields = character(),
+                                            post_sets = character()) {
   indexed_variables = vapply(
     index$variables, function(variable) variable$name, character(1)
   )
@@ -2770,7 +2950,7 @@ sparse_validate_output_selectors = function(index, variables = NULL,
     is.atomic(value) && !is.object(value) &&
       (is.numeric(value) || is.logical(value))
   }, logical(1))]
-  available_variables = unique(c(indexed_variables, data_variables))
+  available_variables = unique(c(indexed_variables, data_variables, post_fields))
   if (is.null(variables)) variables = character()
   if (!is.character(variables) || is.object(variables) || anyNA(variables) ||
       any(!nzchar(variables))) {
@@ -2811,14 +2991,17 @@ sparse_validate_output_selectors = function(index, variables = NULL,
         "name each selector with its model dimension, for example list(reg = \"south\")"
       )
     }
-    unknown_dimensions = setdiff(dimension_names, names(index$sets))
+    coefficient_axes = unlist(unname(lapply(data[variables], dimnames)),
+                              recursive = FALSE)
+    available_dimensions = unique(c(names(index$sets), names(coefficient_axes), post_sets))
+    unknown_dimensions = setdiff(dimension_names, available_dimensions)
     if (length(unknown_dimensions)) {
       sparse_output_selector_error(
         "dimensions", dimensions,
         sprintf("unknown dimension name(s): %s",
                 paste(shQuote(unknown_dimensions), collapse = ", ")),
         sprintf("choose dimension names from: %s",
-                paste(shQuote(names(index$sets)), collapse = ", "))
+                paste(shQuote(available_dimensions), collapse = ", "))
       )
     }
     for (dimension in dimension_names) {
@@ -2834,6 +3017,11 @@ sparse_validate_output_selectors = function(index, variables = NULL,
         )
       }
       available_labels = index$sets[[dimension]]$values
+      if (is.null(available_labels)) {
+        axes = coefficient_axes[names(coefficient_axes) == dimension]
+        if (!length(axes)) next
+        available_labels = unique(unlist(axes, use.names = FALSE))
+      }
       unknown_labels = setdiff(selector, available_labels)
       if (length(unknown_labels)) {
         sparse_output_selector_error(
@@ -3033,71 +3221,11 @@ sparse_gc_bytes = function() {
   as.numeric(sum(info[, "used"])) * 8
 }
 
-sparse_restrict_index = function(index, equation_ids, state) {
-  active = index
-  active$equations = index$equations[equation_ids]
-  references = unique(unlist(lapply(active$equations, function(equation) {
-    vapply(equation$terms, function(term) term$ref$name, character(1))
-  }), use.names = FALSE))
-  references = union(references, index$closure_names)
-  variable_ids = which(vapply(index$variables, function(variable) {
-    variable$name %in% references
-  }, logical(1)))
-  active$variables = index$variables[variable_ids]
-  active$variable_by_name = setNames(
-    as.list(seq_along(active$variables)),
-    vapply(active$variables, function(variable) variable$name, character(1))
-  )
-
-  global_start = 1L
-  endo_start = 1L
-  for (id in seq_along(active$variables)) {
-    variable = active$variables[[id]]
-    variable$global_start = as.integer(global_start)
-    variable$global_end = as.integer(global_start + variable$n - 1L)
-    variable$exogenous = variable$name %in% index$closure_names
-    if (variable$exogenous) {
-      variable$endo_start = NA_integer_
-    } else {
-      variable$endo_start = as.integer(endo_start)
-      endo_start = endo_start + variable$n
-    }
-    active$variables[[id]] = variable
-    global_start = global_start + variable$n
-  }
-
-  active$variable_count = as.integer(global_start - 1L)
-  active$endogenous_count = as.integer(endo_start - 1L)
-  active$equation_ids = as.integer(equation_ids)
-  active$full_equation_count = index$equation_count
-  active$full_endogenous_count = index$endogenous_count
-  active$row_layout_ready = FALSE
-  active$pattern_cache = NULL
-  active$column_order = NULL
-  sparse_build_row_layout(NULL, active, state)
-}
-
 sparse_select_simulation_index = function(index, spec, state,
                                           postsim = TRUE) {
-  # Post-simulation formulas are evaluated lazily after the numerical solve.
-  # They must not expand the solve to include reporting equations.
-  if (is.null(spec) || !length(spec$simulation_equation_candidates)) {
-    return(index)
-  }
-  if (!isTRUE(index$row_layout_ready)) {
-    index = sparse_build_row_layout(spec, index, state)
-  }
-  for (cut in spec$simulation_equation_candidates) {
-    candidate = sparse_restrict_index(
-      index, seq_len(as.integer(cut)), state
-    )
-    if (candidate$equation_count == candidate$endogenous_count &&
-        candidate$equation_count > 0L) {
-      candidate$simulation_boundary = as.integer(cut)
-      return(candidate)
-    }
-  }
-  index
+  # Output retention does not change which declared equations are solved.
+  if (isTRUE(index$row_layout_ready)) return(index)
+  sparse_build_row_layout(spec, index, state)
 }
 
 sparse_estimate_memory = function(model, index, engine = "sparse",
@@ -3181,6 +3309,11 @@ sparse_check_budget = function(estimate, budget) {
     matrix_start = proc.time()[[3L]]
   }
   .transaction_fault("compilation")
+  if (!isTRUE(state$.initial_data_ready)) {
+    sparse_apply_updates(
+      state, index, model$sparseSpec, updates = model$sparseSpec$simulation_actions
+    )
+  }
   column_order = sparse_lhs_column_order(index, state)
   index$column_order = column_order
   emitted = sparse_emit_system(state, index, shocks)
@@ -3289,8 +3422,10 @@ sparse_check_budget = function(estimate, budget) {
   sparse_apply_shocks(state, index, shocks)
   sparse_apply_updates(
     state, index, model$sparseSpec,
-    updates = model$sparseSpec$simulation_updates
+    updates = model$sparseSpec$coefficient_updates
   )
+  .tablo_check_coefficient_bounds(sparse_state_data(state),
+                                  model$sparseSpec$updated_coefficient_bounds, "UPDATE")
   if (isTRUE(measure)) {
     update_end = proc.time()[[3L]]
     update_bytes = sparse_gc_bytes()
@@ -3427,6 +3562,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     # copy-on-modify lists isolate a failed transaction from committed state.
     state$.solver_cache = committed_state$.solver_cache
   }
+  state$data[intersect(names(state$data), model$sparseSpec$post_fields)] = NULL
   closure = model$closure
   if (is.null(closure)) closure = character()
   index_is_invalid = is.null(index) || !length(index) ||
@@ -3440,10 +3576,15 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     stop("Sparse engine is not loaded; call loadTablo() and loadData() first",
          call. = FALSE)
   }
-  index = sparse_rebuild_columns(index, closure)
-  if (!isTRUE(index$row_layout_ready)) {
-    index = sparse_build_row_layout(model$sparseSpec, index, state)
+  accepted_simulation = isTRUE(committed_state$.accepted_simulation)
+  if (accepted_simulation) {
+    .check_tablo_assertions(model$sparseSpec$assertions, state, index,
+                            phase = "initial")
   }
+  index = sparse_rebuild_columns(index, closure)
+  index = sparse_select_simulation_index(
+    index, model$sparseSpec, state, postsim = postsim
+  )
   full_index = index
   budget = memory_budget
   if (is.null(budget) || !length(budget)) budget = model$memoryBudget
@@ -3465,14 +3606,14 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
   if (project_outputs) {
     validated = sparse_validate_output_selectors(
       full_index, variables, dimensions, memory_budget = budget,
-      state = state
+      state = state,
+      post_fields = if (postsim) setdiff(model$sparseSpec$post_fields,
+                                        model$sparseSpec$post_sets),
+      post_sets = if (postsim) model$sparseSpec$post_dimensions
     )
     variables = validated$variables
     dimensions = validated$dimensions
   }
-  index = sparse_select_simulation_index(
-    index, model$sparseSpec, state, postsim = postsim
-  )
   if (index$equation_count != index$endogenous_count) {
     stop(sprintf(
       "Sparse system is not square: %s equations, %s endogenous variables.",
@@ -3507,6 +3648,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
   )
   start_time = proc.time()[[3L]]
   shocks = sparse_resolve_shocks(model, state, index)
+  if (accepted_simulation) sparse_clear_omitted_shocks(state, index, shocks)
   change_mask = sparse_change_mask(index)
   final_solution = NULL
   applied_shocks = list(
@@ -3514,6 +3656,10 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     values = numeric(length(shocks$values)),
     labels = shocks$labels
   )
+  extrapolate = length(steps) > 1L
+  weights = .tablo_euler_weights(steps)
+  coefficient_names = .tablo_updated_coefficients(model$sparseSpec)
+  extrapolate_coefficients = extrapolate && length(coefficient_names) > 0L
   max_nnz = 0
   residual_history = list()
   solver_diagnostics_history = list()
@@ -3529,6 +3675,8 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     applied_shocks = sparse_advance_applied_shocks(
       applied_shocks, remaining
     )
+    coefficient_result = NULL
+    original_coefficients = sparse_state_data(state)[coefficient_names]
     step_results = vector("list", length(steps))
     for (step_id in seq_along(steps)) {
       sparse_restore_checkpoint(state, outer_checkpoint)
@@ -3546,6 +3694,8 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
         applied_subshocks = sparse_advance_applied_shocks(
           applied_subshocks, substep
         )
+        state$.initial_data_ready =
+          !accepted_simulation && iteration == 1L && current_step == 1L
         solved = sparse_solve_one_step(
           state, model, index, substep, backend, reduction,
           measure = diagnostics,
@@ -3628,16 +3778,28 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
         )
       }
       step_results[[step_id]] = step_result
+      if (extrapolate_coefficients) {
+        coefficient_result = .tablo_add_euler_coefficients(
+          coefficient_result, sparse_state_data(state)[coefficient_names],
+          weights[[step_id]]
+        )
+      }
     }
     iteration_solution = sparse_extrapolate_steps(step_results, steps)
-    sparse_restore_checkpoint(state, outer_checkpoint)
-    sparse_apply_solution(state, index, iteration_solution)
-    sparse_apply_shocks(state, index, remaining)
-    .transaction_fault("simulation-update", list(iteration = iteration))
-    sparse_apply_updates(
-      state, index, model$sparseSpec,
-      updates = model$sparseSpec$simulation_updates
-    )
+    if (extrapolate) {
+      sparse_restore_checkpoint(state, outer_checkpoint)
+      sparse_apply_solution(state, index, iteration_solution)
+      sparse_apply_shocks(state, index, remaining)
+      .transaction_fault("simulation-update", list(iteration = iteration))
+      if (extrapolate_coefficients) {
+        state$data[coefficient_names] = .tablo_finish_euler_coefficients(
+          coefficient_result, original_coefficients
+        )
+        .tablo_check_coefficient_bounds(sparse_state_data(state),
+                                        model$sparseSpec$updated_coefficient_bounds,
+                                        "extrapolation")
+      }
+    }
     final_solution = sparse_add_solution(
       final_solution, iteration_solution, change_mask
     )
@@ -3645,6 +3807,9 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
   if (is.null(final_solution)) final_solution = numeric(index$endogenous_count)
   sparse_apply_solution(state, index, final_solution)
   sparse_apply_shocks(state, index, shocks)
+  sparse_apply_updates(
+    state, index, model$sparseSpec, updates = model$sparseSpec$simulation_actions
+  )
   solution = final_solution
   if (output == "full") names(solution) = sparse_endogenous_labels(index)
   diagnostics_result = list(

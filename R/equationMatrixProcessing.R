@@ -45,28 +45,21 @@ generateEquationCoefficientMatrix = function(variableStatements, equationStateme
       toRet[[length(toRet) + 1]] = sprintf('equations = c(equations,%s)' , expr)
 
     } else{
-      toRet[[length(toRet) + 1]] = sprintf('equations = c(equations,unlist(do.call(c,%s)))' , expr)
+      toRet[[length(toRet) + 1]] = sprintf('equations = c(equations,unlist(%s))' , expr)
 
     }
   }
 
 
   for (s in variableStatements) {
-    dimensions = s$parsed$elements[grep('\\(all,', s$parsed$elements)]
-    qualifiers = gsub('<>', '!=', gsub(':', ",", gsub(
-      '=', '==', gsub('\\(all,', 'all(', dimensions)
-    )))
-
-
-    variableDefinition = correctFormula(s$parsed$equation)
-
-    if (length(variableDefinition) == 1) {
-      variableName = deparse1(variableDefinition)
-    } else {
-      variableName = deparse1(variableDefinition[[2]])
-    }
-    variableIndices = Map(function(f)
-      str2lang(f)[[2]], qualifiers)
+    ref = sparse_parse_ref(correctFormula(s$parsed$equation))
+    dimensions = s$parsed$elements[grepl("^\\s*\\(all,", s$parsed$elements)]
+    domains = sparse_order_domains(lapply(dimensions, sparse_parse_qualifier),
+                                   ref$indices)
+    variableName = ref$name
+    variableIndices = vapply(domains, function(domain) {
+      deparse1(as.name(domain$index))
+    }, "")
 
 
     if (length(variableIndices) > 0) {
@@ -76,7 +69,7 @@ generateEquationCoefficientMatrix = function(variableStatements, equationStateme
         paste(rep('\"%s\"', length(
           variableIndices
         )), collapse = ','),
-        paste(unlist(variableIndices), collapse = ',')
+        paste(variableIndices, collapse = ',')
       )
     } else {
       expr = sprintf("'%s[%s]'",
@@ -86,20 +79,18 @@ generateEquationCoefficientMatrix = function(variableStatements, equationStateme
                      )), collapse = ','))
     }
 
-    for (qualifier in c(qualifiers)) {
-      q = str2lang(qualifier)
-      expr = sprintf(#        'for(%s in %s){%s}',
+    for (domain in domains) {
+      expr = sprintf(
         'Map(function(%s)%s,%s)',
-        deparse1(q[[2]]),
-        expr,
-        deparse1(q[[3]]))
+        deparse1(as.name(domain$index)), expr, deparse1(as.name(domain$set))
+      )
     }
     #    toRet[[length(toRet) + 1]] = expr
-    if (length(qualifiers) == 0) {
+    if (length(domains) == 0) {
       toRet[[length(toRet) + 1]] = sprintf('variables = c(variables,%s)' , expr)
 
     } else{
-      toRet[[length(toRet) + 1]] = sprintf('variables = c(variables,unlist(do.call(c,%s)))' , expr)
+      toRet[[length(toRet) + 1]] = sprintf('variables = c(variables,unlist(%s))' , expr)
 
     }
   }

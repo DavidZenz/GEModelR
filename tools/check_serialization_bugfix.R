@@ -146,7 +146,7 @@ serialization_bugfix_git_source = function(root, commit, relative) {
     serialization_bugfix_stop("Before-Commit is not one exact commit id")
   }
   serialization_bugfix_command(
-    serialization_bugfix_git_executable(), c("-C", root, "cat-file", "-e", paste0(commit, "^{commit}")),
+    serialization_bugfix_git_executable(), c("-C", shQuote(root), "cat-file", "-e", shQuote(paste0(commit, "^{commit}"))),
     label = "git commit validation"
   )
   output = tempfile("serialization-bugfix-before-source-", fileext = ".R")
@@ -154,7 +154,7 @@ serialization_bugfix_git_source = function(root, commit, relative) {
   on.exit(unlink(c(output, error), force = TRUE), add = TRUE)
   result = tryCatch(
     system2(
-      serialization_bugfix_git_executable(), c("-C", root, "show", paste0(commit, ":", relative)),
+      serialization_bugfix_git_executable(), c("-C", shQuote(root), "show", shQuote(paste0(commit, ":", relative))),
       stdout = output, stderr = error
     ),
     error = function(condition) {
@@ -316,7 +316,7 @@ serialization_bugfix_validate_protection = function(root) {
     rep("R/modelSerialization.R", 2L)
   ) || !identical(
     unname(map[["Normalized-Source-Fingerprint"]]),
-    rep("dff2b8054c4f03051dfa919fc46c00b1", 2L)
+    rep("f2d351599a112fa5cadb49f03f137e0a", 2L)
   )) {
     serialization_bugfix_stop(
       "identity map does not retain the exact reviewed serialization exclusion"
@@ -481,7 +481,8 @@ serialization_bugfix_candidate_script = function() {
   )
 }
 
-serialization_bugfix_run_candidate = function(root, after, predecessor) {
+serialization_bugfix_run_candidate = function(
+    root, after, predecessor, source_commit = NULL) {
   candidate_root = tempfile("serialization-bugfix-source-")
   if (!dir.create(candidate_root, recursive = TRUE, showWarnings = FALSE)) {
     serialization_bugfix_stop("plain-source candidate root could not be created")
@@ -491,27 +492,31 @@ serialization_bugfix_run_candidate = function(root, after, predecessor) {
   if (!dir.create(r_destination, recursive = TRUE, showWarnings = FALSE)) {
     serialization_bugfix_stop("plain-source candidate R directory could not be created")
   }
-  r_files = list.files(file.path(root, "R"), pattern = "\\.R$",
-                       recursive = TRUE, full.names = TRUE)
-  if (!length(r_files) || any(!file.copy(
-    r_files, file.path(r_destination, basename(r_files)), overwrite = TRUE
-  ))) {
-    serialization_bugfix_stop("plain-source candidate R files could not be copied")
+  registry = "inst/migration/predecessor-fingerprints.dcf"
+  if (is.null(source_commit)) {
+    r_files = list.files(file.path(root, "R"), pattern = "\\.R$",
+                         recursive = TRUE)
+    paths = c("DESCRIPTION", registry, file.path("R", r_files))
+  } else {
+    paths = serialization_bugfix_command(
+      serialization_bugfix_git_executable(),
+      c("-C", shQuote(root), "ls-tree", "-r", "--name-only",
+        shQuote(source_commit), "--", "DESCRIPTION", registry, "R"),
+      label = "historical serialization companion paths"
+    )$stdout
   }
-  if (!file.copy(file.path(root, "DESCRIPTION"), candidate_root,
-                 overwrite = TRUE)) {
-    serialization_bugfix_stop("plain-source candidate DESCRIPTION could not be copied")
+  if (!all(c("DESCRIPTION", registry, "R/GEModel.R") %in% paths)) {
+    serialization_bugfix_stop("plain-source candidate companion files are incomplete")
   }
-  registry_destination = file.path(
-    candidate_root, "inst", "migration", "predecessor-fingerprints.dcf"
-  )
-  dir.create(dirname(registry_destination), recursive = TRUE,
-             showWarnings = FALSE)
-  if (!file.copy(
-    file.path(root, "inst", "migration", "predecessor-fingerprints.dcf"),
-    registry_destination, overwrite = TRUE
-  )) {
-    serialization_bugfix_stop("plain-source candidate lineage registry could not be copied")
+  for (relative in paths) {
+    destination = file.path(candidate_root, relative)
+    dir.create(dirname(destination), recursive = TRUE, showWarnings = FALSE)
+    if (!is.null(source_commit)) {
+      writeBin(serialization_bugfix_git_source(root, source_commit, relative),
+               destination)
+    } else if (!file.copy(file.path(root, relative), destination)) {
+      serialization_bugfix_stop("plain-source candidate file could not be copied")
+    }
   }
   candidate_serialization = file.path(candidate_root, "R", "modelSerialization.R")
   writeBin(after, candidate_serialization)
@@ -722,12 +727,19 @@ serialization_bugfix_verify_current = function(root = serialization_bugfix_repos
   added = sort(setdiff(names(new), names(old)))
   changed = sort(intersect(names(old), names(new))[!vapply(intersect(names(old), names(new)),
     function(name) identical(old[[name]], new[[name]]), logical(1))])
-  allowedAdded = c(".serialization_atomic_save_rds", ".serialization_is_exact_predecessor_source",
-    ".serialization_predecessor_data", ".serialization_raw_fingerprint", ".serialization_source_fingerprints_match")
-  # The follow-up also normalizes only the exact predecessor source at save;
-  # loading, source identity and unchanged-state protection remain checked.
-  allowedChanged = c(".build_logical_state_payload", ".validate_logical_state_payload",
-    ".validate_reconstructed_logical_state")
+  allowedAdded = c(
+    ".serialization_atomic_save_rds", ".serialization_body_fingerprint",
+    ".serialization_has_accepted_levels", ".serialization_is_exact_predecessor_source",
+    ".serialization_legacy_object_fingerprint", ".serialization_map_text",
+    ".serialization_predecessor_data", ".serialization_raw_fingerprint",
+    ".serialization_reconcile_set_labels", ".serialization_source_fingerprints_match",
+    ".serialization_unmark_utf8", ".serialization_xdr_body"
+  )
+  allowedChanged = c(
+    ".build_logical_state_payload", ".restore_logical_state_payload",
+    ".serialization_model_shocks", ".serialization_object_fingerprint",
+    ".validate_logical_state_payload", ".validate_reconstructed_logical_state"
+  )
   if (length(setdiff(names(old), names(new))) || !identical(added, allowedAdded) ||
       !identical(changed, allowedChanged) ||
       review$`Added-Functions` != paste(allowedAdded, collapse = ";") ||
@@ -735,7 +747,11 @@ serialization_bugfix_verify_current = function(root = serialization_bugfix_repos
     serialization_bugfix_stop("current source exceeds the reviewed function delta")
   }
   predecessor = file.path(root, "tests", "testthat", "fixtures", "serialization", "tabloToR-schema1-lineage.rds")
-  historicalResult = serialization_bugfix_run_candidate(root, approved$after, predecessor)
+  # The historical patch was reviewed with its companion loader and solver.
+  # Replay that exact runtime before testing the current implementation.
+  historicalResult = serialization_bugfix_run_candidate(
+    root, approved$after, predecessor, source_commit = historical$`Before-Commit`
+  )
   currentResult = serialization_bugfix_run_candidate(root, current, predecessor)
   list(clean = TRUE, mode = "current", record = historical, current_review = review,
     protection = protection, candidate = currentResult, historical_candidate = historicalResult,
