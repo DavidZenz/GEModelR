@@ -5,12 +5,14 @@ benchmark_gap_process = function(command, arguments = character(),
     old = setwd(directory)
     on.exit(setwd(old), add = TRUE)
   }
+  if (length(environment)) withr::local_envvar(environment)
   output = suppressWarnings(system2(
-    command, arguments, stdout = TRUE, stderr = TRUE, env = environment
+    command, arguments, stdout = TRUE, stderr = TRUE
   ))
   status = attr(output, "status")
   if (is.null(status)) status = 0L
-  list(status = as.integer(status), output = as.character(output))
+  list(status = as.integer(status),
+       output = c(as.character(output), attr(output, "errmsg")))
 }
 
 benchmark_gap_isolated_environment = function(library) {
@@ -18,12 +20,16 @@ benchmark_gap_isolated_environment = function(library) {
   ambient = ambient[!vapply(ambient, function(path) {
     dir.exists(file.path(path, "GEModelR"))
   }, logical(1))]
+  startup = file.path(library, ".disabled-user-startup")
+  # R CMD check can put the package and its dependencies in one R_LIBS directory.
+  libraries = c(library, Sys.getenv("R_LIBS"))
   c(
-    paste0("GEModelR_GAP_TEST_LIBRARY=", library),
-    paste0("R_LIBS_USER=", library),
-    paste0("R_LIBS_SITE=", paste(ambient, collapse = .Platform$path.sep)),
-    "R_ENVIRON_USER=/dev/null",
-    "R_PROFILE_USER=/dev/null"
+    GEModelR_GAP_TEST_LIBRARY = library,
+    R_LIBS = paste(libraries[nzchar(libraries)], collapse = .Platform$path.sep),
+    R_LIBS_USER = library,
+    R_LIBS_SITE = paste(ambient, collapse = .Platform$path.sep),
+    R_ENVIRON_USER = startup,
+    R_PROFILE_USER = startup
   )
 }
 
@@ -177,6 +183,20 @@ benchmark_gap_metric = function(frame, name) {
   if (length(value) != 1L) return(NA_character_)
   as.character(value[[1L]])
 }
+
+test_that("the benchmark launcher passes and restores the child environment", {
+  key = "GEModelR_BENCHMARK_LAUNCH_TEST"
+  withr::local_envvar(stats::setNames("parent value", key))
+  result = benchmark_gap_process(
+    file.path(R.home("bin"), "Rscript"),
+    c("--vanilla", "-e", shQuote(sprintf("cat(Sys.getenv('%s'))", key))),
+    environment = stats::setNames("child value = with spaces", key)
+  )
+
+  expect_identical(result$status, 0L, info = paste(result$output, collapse = "\n"))
+  expect_identical(result$output, "child value = with spaces")
+  expect_identical(Sys.getenv(key), "parent value")
+})
 
 test_that("installed sweep executes the packaged child with RDS input", {
   state = benchmark_gap_build_install()
