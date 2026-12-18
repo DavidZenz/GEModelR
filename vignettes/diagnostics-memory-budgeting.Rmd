@@ -12,6 +12,17 @@ vignette: >
 
 The sparse engine can estimate its memory needs before a solve, enforce a
 per-model memory budget, and retain additional solve diagnostics when asked.
+With `diagnostics = TRUE`, `model$lastDiagnostics$balancing` describes the
+last linear system solved by the Matrix or legacy engine. `attempted` and
+`passes` show whether a small relative pivot triggered rescaling.
+`change` is the maximum change in the base-two logarithms of the row and
+column scales. `initial_pivot` and `balanced_pivot` report relative pivots
+when available. Balancing stops after 12 to 48 passes. `limit_reached`
+records the cap, while `accepted` and `reason` describe acceptance of
+that linear system. The model still checks the original equations.
+For a rejected solve, check for dependent constraints and incompatible
+units before changing the closure.
+
 The examples below use the small generated fixture shared with the other
 vignettes.
 
@@ -47,14 +58,25 @@ memoryEstimate = model$estimateMemory(engine = "sparse", postsim = FALSE)
 print(memoryEstimate)
 ```
 
-The public estimate describes generic sparse storage. During `solveModel()`,
-the selected structured backend additionally accounts for its partition:
-dense regional/global matrices and factors, simultaneously live copies,
-coupling transfers, local factor fill, Arnoldi vectors and worker scratch.
-The budget guard uses this fuller estimate before assembly. Counts from the
-original partition can overestimate storage later removed by elimination.
-Factor fill and allocator overhead remain estimates; this is not a hard cap
-on process RSS. Detailed solve diagnostics retain the component estimates.
+The default `backend = "Matrix"` describes generic sparse storage. For a
+structured GTAP model, use the same backend and `postsim` setting as your
+planned solve. The estimate constructs the partition and uses the same
+calculation as the budget check before assembly.
+
+```{r structured-estimate, eval=FALSE}
+plan = model$estimateMemory("sparse", postsim = FALSE,
+                            backend = "StructuredSchurFGMRES")
+plan$estimated_peak_bytes / 1024^3
+plan$estimated_schur_bytes
+```
+
+The structured estimate includes dense regional and global matrices and
+factors, simultaneous copies, coupling transfers, local factor fill, Arnoldi
+vectors and worker buffers. The initial partition includes rows that later
+elimination can remove. Factor fill and allocator overhead also vary. Treat
+the result as a planning estimate in bytes. Actual peak resident memory can
+differ. A successful estimate alone does not establish backend availability
+or numerical solvability.
 
 ## Set a memory budget
 

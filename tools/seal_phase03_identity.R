@@ -640,11 +640,16 @@ seal_verify_qualification_transcript = function(
 }
 
 seal_run_gate = function(root, relative, arguments, code, patterns) {
+  # Some CLI checks discover their repository by walking up from getwd().
+  # Bind both the script and its working directory to the selected tree.
+  root = normalizePath(root, mustWork = TRUE)
+  previous = setwd(root)
+  on.exit(setwd(previous), add = TRUE)
   script = file.path(root, relative)
   if (!file.exists(script)) seal_abort(code, script)
   rscript = file.path(R.home("bin"), "Rscript")
   output = suppressWarnings(system2(
-    rscript, c("--vanilla", script, arguments),
+    rscript, c("--vanilla", shQuote(script), arguments),
     stdout = TRUE, stderr = TRUE
   ))
   status = attr(output, "status")

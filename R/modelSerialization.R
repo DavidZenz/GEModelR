@@ -197,13 +197,17 @@
   }
 
   current = .serialization_current_package_lineage()
-  previous_release = current
-  previous_release$version = "0.1.0"
-  # 0.1.1 reads the published 0.1.0 schema-1 lineage. Its payload still goes
-  # through the same fingerprint and reconstructed-state checks.
-  if (identical(lineage, current) ||
-      (identical(current$version, "0.1.1") && identical(lineage, previous_release))) {
+  if (identical(lineage, current)) {
     return(invisible("current"))
+  }
+
+  # Both published schema-1 writers share the current lineage fingerprint.
+  # Keep the older GEModelR path separate from predecessor normalization.
+  if (identical(current$version, "0.2.0") &&
+      lineage$version %in% c("0.1.0", "0.1.1")) {
+    prior = current
+    prior$version = unname(lineage$version)
+    if (identical(lineage, prior)) return(invisible("current"))
   }
 
   registry = .serialization_package_lineage_registry()
@@ -541,22 +545,22 @@
 }
 
 .serialization_model_shocks = function(model) {
-  explicit = model$explicitShocks
-  if (length(explicit)) {
-    return(sparse_normalize_shocks(explicit))
-  }
-  if (identical(model$loadedEngine, "sparse") &&
-      is.environment(model$sparseState) && length(model$sparseIndex)) {
-    resolved = sparse_resolve_shocks(
-      model, model$sparseState, model$sparseIndex
-    )
-    return(list(
-      labels = as.character(resolved$labels),
-      values = as.numeric(resolved$values)
-    ))
-  }
-  shocks = model$shocks
-  sparse_normalize_shocks(if (length(shocks)) shocks else NULL)
+  # The last legacy solve populates model$shocks with a dense working
+  # vector. The next solve can have a different live input, even before
+  # the first solve or after direct replacement of variableValues.
+  index = .closure_index(model)
+  source = if (identical(model$loadedEngine, "legacy")) {
+    input = .legacy_shock_input(model)
+    if (!length(model$closure) && length(input$labels)) {
+      # Legacy models can infer whole exogenous variables from their shocks.
+      # Keep the saved declaration empty so later shocks can still change it.
+      owners = vapply(input$labels, function(label) sparse_parse_label(label)$name, "")
+      index = sparse_rebuild_columns(index, unique(owners))
+    }
+    list(explicitShocks = input)
+  } else model
+  resolved = sparse_resolve_shocks(source, model$sparseState, index)
+  sparse_normalize_shocks(list(labels = resolved$labels, values = resolved$values))
 }
 
 .serialization_atomic_save_rds = function(object, file,
@@ -631,6 +635,10 @@
     memory_budget = model$memoryBudget,
     diagnostics = model$lastDiagnostics
   )
+  if (length(model$.closureSwaps)) {
+    payload$schema_version = 2L
+    payload$swaps = model$.closureSwaps
+  }
   .validate_logical_state_payload(payload)
   payload
 }
@@ -649,16 +657,32 @@
     "engine", "levels",
     "closure", "shocks", "accepted", "memory_budget", "diagnostics"
   )
+  partial = identical(payload[["schema_version"]], 2L) &&
+    "swaps" %in% names(payload)
+  if (partial) {
+    expected = c(expected, "swaps")
+    swaps = payload[["swaps"]]
+    if (!is.list(swaps) || is.object(swaps) ||
+        !identical(names(swaps), c("endo", "exo")) ||
+        !all(vapply(swaps, function(x) is.character(x) && !is.object(x) &&
+          is.null(attributes(x)) && length(x) > 0L && !anyNA(x), TRUE)) ||
+        length(swaps$endo) != length(swaps$exo)) {
+      .serialization_stop("invalid coordinate closure swaps")
+    }
+  }
   .serialization_validate_names(payload, expected, "top-level")
   if (!is.character(payload$schema) || length(payload$schema) != 1L ||
       !identical(payload$schema, .serialization_schema)) {
     .serialization_stop("schema identifier is unsupported")
   }
   if (!is.integer(payload$schema_version) ||
-      !identical(payload$schema_version, .serialization_schema_version)) {
+      (!partial && !identical(payload$schema_version, .serialization_schema_version))) {
     .serialization_stop("schema version is unsupported")
   }
   lineage = .serialization_validate_package_lineage(payload$package_lineage)
+  if (partial && !identical(payload$package_lineage, .serialization_current_package_lineage())) {
+    .serialization_stop("package lineage does not support schema 2")
+  }
   if (!is.character(payload$engine) || length(payload$engine) != 1L ||
       is.na(payload$engine) ||
       !payload$engine %in% c("legacy", "sparse")) {
@@ -913,7 +937,18 @@
     numeric_updates = Filter(function(update) {
       is.null(update$mapping) && is.double(payload$levels[[update$target$name]])
     }, reconstructed_updates)
-    unique(c(available_variables, vapply(numeric_updates, function(update) {
+    # Sparse exogenous variables with no shock keep the original logical
+    # NA array. Only accept that exact template for untouched variables.
+    untouched = vapply(available_variables, function(name) {
+      value = payload$levels[[name]]
+      if (!is.logical(value) || !identical(value, rebuilt_levels[[name]]) ||
+          !all(is.na(value)) || !identical(payload$engine, "sparse")) return(FALSE)
+      index = restored$sparseIndex
+      variable = index$variables[[index$variable_by_name[[name]]]]
+      !length(payload$accepted$solution) ||
+        (isTRUE(variable$exogenous) && !length(variable$exceptions))
+    }, logical(1))
+    unique(c(available_variables[!untouched], vapply(numeric_updates, function(update) {
       update$target$name
     }, "")))
   } else character()
@@ -998,25 +1033,18 @@
       "closure contains variables absent from the reconstructed model"
     )
   }
-  shock_variables = vapply(
-    payload$shocks$labels,
-    function(label) {
-      tryCatch(
-        sparse_parse_label(label)$name,
-        error = function(error) {
-          .serialization_stop(sprintf(
-            "shock label is invalid: %s", conditionMessage(error)
-          ))
-        }
-      )
-    },
-    character(1)
-  )
-  if (length(shock_variables) &&
-      any(!shock_variables %in% payload$closure)) {
-    .serialization_stop(
-      "shock labels are outside the reconstructed model closure"
+  if (length(payload$shocks$labels)) {
+    coords = tryCatch(
+      .closure_coordinates(payload$shocks$labels, .closure_index(restored)),
+      error = function(error) {
+        .serialization_stop(sprintf("shock label is invalid: %s", conditionMessage(error)))
+      }
     )
+    infer_legacy = identical(payload$engine, "legacy") && !length(payload$closure)
+    if (!infer_legacy && any(!xor(coords$exogenous, coords$label %in%
+                                  c(payload$swaps$endo, payload$swaps$exo)))) {
+      .serialization_stop("shock labels are outside the reconstructed model closure")
+    }
   }
 
   expected_solution_length = if (identical(payload$engine, "sparse")) {
@@ -1038,6 +1066,14 @@
     .serialization_stop(
       "accepted solution names must be unique and non-missing"
     )
+  }
+
+  if (length(payload$swaps) && length(solution_names)) {
+    expected = sparse_endogenous_labels(.closure_index(restored))
+    matches = if (identical(payload$engine, "sparse")) {
+      identical(solution_names, expected)
+    } else setequal(.legacy_label_key(solution_names), expected)
+    if (!matches) .serialization_stop("solution labels do not match coordinate closure")
   }
 
   level_fields = names(payload$levels)
@@ -1263,6 +1299,12 @@
     candidate$loadData(
       payload$source$loaded_data, engine = payload$engine
     )
+    if (length(payload$swaps)) {
+      candidate$swapClosure(payload$swaps$endo, payload$swaps$exo)
+      if (!identical(candidate$.closureSwaps, payload$swaps)) {
+        .serialization_stop("noncanonical closure coordinates")
+      }
+    }
     candidate
   }, error = function(error) {
     .serialization_stop(sprintf(

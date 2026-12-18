@@ -36,6 +36,12 @@ navbar:
         - text: User guides
         - text: First simulation
           href: articles/first-simulation.html
+        - text: Closure swaps
+          href: articles/closure-swaps.html
+        - text: GTAP scenarios
+          href: articles/gtap-scenarios.html
+        - text: Quota calibration
+          href: articles/gtap-quota.html
         - text: Legacy-to-sparse migration
           href: articles/legacy-to-sparse.html
         - text: Backend selection
@@ -57,6 +63,9 @@ articles:
   - title: User guides
     contents:
       - first-simulation
+      - closure-swaps
+      - gtap-scenarios
+      - gtap-quota
       - legacy-to-sparse
       - backend-selection
       - diagnostics-memory-budgeting

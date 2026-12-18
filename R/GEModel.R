@@ -6,6 +6,24 @@
 #   solve the model (for the given coefficients)
 #   update data (execute all updates/formulas always)
 
+.legacy_check_solution = function(A, solution, rhs) {
+  # Check the residual relative to the actual right-hand side, including
+  # tiny shocks. A unit absolute floor can hide an incompatible target.
+  lhs = as.numeric(A %*% as.numeric(solution))
+  rhs = as.numeric(rhs)
+  if (length(lhs) != length(rhs) || any(!is.finite(solution))) {
+    stop("Invalid legacy candidate solution", call. = FALSE)
+  }
+  residual = sparse_relative_l2(lhs - rhs, rhs, absolute_floor = 0)
+  if (!is.finite(residual) || residual > 2e-7) {
+    stop(sprintf(
+      "Legacy candidate relative residual %.3e exceeds tolerance %.3e",
+      residual, 2e-7
+    ), call. = FALSE)
+  }
+  invisible(NULL)
+}
+
 .gemodelr_condition = function(primary_class, message, fields = list()) {
   if (!is.character(primary_class) || length(primary_class) != 1L ||
       is.na(primary_class) || !grepl("^GEModelR_", primary_class)) {
@@ -205,6 +223,7 @@ GEModel = setRefClass(
     memoryBudget = 'numeric',
     lastDiagnostics = 'list',
     compactOutput = 'list',
+    .closureSwaps = 'list',
     .postsimRecord = 'list'
   ),
   methods = list(
@@ -223,8 +242,10 @@ GEModel = setRefClass(
       prepared = tryCatch({
         legacy_results = tryCatch(processTablo(tabloPath),
                                   error = function(error) NULL)
-        sparse_results = tryCatch(sparse_process_tablo(tabloPath),
-                                  error = function(error) NULL)
+        sparse_results = tryCatch(
+          sparse_process_tablo(tabloPath, legacy_results$statements),
+          error = function(error) NULL
+        )
         results = if (!is.null(legacy_results)) {
           legacy_results
         } else {
@@ -310,6 +331,8 @@ GEModel = setRefClass(
       basicChangeVariables <<- prepared$basic_change_variables
       variables <<- prepared$variables
       tabloStatements <<- prepared$statements
+      if (length(.closureSwaps)) .closure_retire_shocks(.self, closure)
+      .closureSwaps <<- list()
       sparseSpec <<- prepared$sparse_spec
       sourceData <<- prepared$source_data
       data <<- list()
@@ -422,6 +445,8 @@ GEModel = setRefClass(
         )
       })
 
+      if (length(.closureSwaps)) .closure_retire_shocks(.self, closure)
+      .closureSwaps <<- list()
       data <<- prepared$data
       variableValues <<- prepared$variable_values
       changeVariables <<- prepared$change_variables
@@ -437,10 +462,10 @@ GEModel = setRefClass(
     },
     setShocks = function(shocks) {
       normalized = sparse_normalize_shocks(shocks)
-      if (identical(loadedEngine, "legacy") &&
+      if (isTRUE(loadedEngine %in% c("legacy", "sparse")) &&
           length(normalized$labels)) {
         tryCatch(
-          legacy_resolve_model_labels(data, normalized$labels, "Shock"),
+          .closure_coordinates(normalized$labels, .closure_index(.self)),
           error = function(error) {
             .gemodelr_abort_validation(
               sprintf("Invalid shock label: %s", conditionMessage(error)),
@@ -459,6 +484,10 @@ GEModel = setRefClass(
       .postsimRecord <<- list()
       lastDiagnostics <<- list()
     },
+    gtap = function() .gtap_helpers(.self),
+    swapClosure = function(makeEndogenous, makeExogenous) {
+      .closure_swap(.self, makeEndogenous, makeExogenous)
+    },
     setClosure = function(exogenous_variables) {
       sparse_set_closure_state(.self, exogenous_variables)
       solution <<- numeric()
@@ -471,12 +500,16 @@ GEModel = setRefClass(
       sparse_set_memory_budget_state(.self, bytes)
     },
     estimateMemory = function(engine = c("legacy", "sparse"),
-                              postsim = TRUE) {
+                              postsim = TRUE, backend = "Matrix") {
       engine = .gemodelr_match_arg(
         engine, c("legacy", "sparse"), "estimateMemory", "engine",
         "Call estimateMemory() with engine = 'legacy' or engine = 'sparse'"
       )
       .gemodelr_require_runtime(.self, "estimateMemory", engine)
+      backend = .gemodelr_match_arg(
+        backend, if (engine == "sparse") .sparse_backend_ids else "Matrix",
+        "estimateMemory", "backend", "Use a sparse backend ID with engine = 'sparse'"
+      )
       if (!is.logical(postsim) || length(postsim) != 1L || is.na(postsim)) {
         .gemodelr_abort_validation(
           "postsim must be one non-missing logical value",
@@ -495,14 +528,13 @@ GEModel = setRefClass(
                           loaded_engine = loadedEngine)
           )
         }
-        idx = sparse_rebuild_columns(sparseIndex, closure)
-        idx = sparse_select_simulation_index(
-          idx, sparseSpec, sparseState, postsim = postsim
-        )
-        return(sparse_estimate_memory(
-          .self, idx, engine = engine, budget = memoryBudget,
-          postsim = postsim, state = sparseState
-        ))
+        state = sparse_make_state(sparse_state_data(sparseState))
+        state$data[intersect(names(state$data), sparseSpec$post_fields)] = NULL
+        idx = sparse_rebuild_columns(sparseIndex, closure, .closureSwaps)
+        idx = sparse_select_simulation_index(idx, sparseSpec, state, postsim)
+        return(.sparse_memory_preflight(
+          .self, idx, state, memoryBudget, postsim, backend
+        )$estimate)
       }
       list(
         engine = "legacy",
@@ -610,7 +642,7 @@ GEModel = setRefClass(
 
       #browser()
 
-      data$eqcoeff = Matrix::sparseMatrix(
+      coefficients = Matrix::sparseMatrix(
         i = iNumbers,
         j = jNumbers,
         x = xValues,
@@ -622,11 +654,8 @@ GEModel = setRefClass(
       )
 
 
-      bigMatrix = data$eqcoeff[, setdiff(colnames(data$eqcoeff), names(shocks)), drop = FALSE]
-
-      #browser()
-
-      smallMatrix = data$eqcoeff[, names(shocks), drop  = FALSE]
+      bigMatrix = coefficients[, setdiff(colnames(coefficients), names(shocks)), drop = FALSE]
+      smallMatrix = coefficients[, names(shocks), drop = FALSE]
 
       # ### Do backsolving first
       # bigMatrix2 = as(bigMatrix, 'TsparseMatrix')
@@ -655,8 +684,33 @@ GEModel = setRefClass(
       #
       # iterationSolution =c(solutionExtra,solutionReduced) [colnames(bigMatrix)]
 
-      iterationSolution=SparseM::solve(bigMatrix,exoVector,sparse=T,tol=1e-40)
-
+      # Check the LU factorization even for a consistent or zero
+      # right-hand side. Then check the residual in the original units.
+      phase = "factorization"
+      balancing = .balancing_record()
+      iterationSolution = tryCatch({
+        factor = Matrix::lu(bigMatrix)
+        candidate = .pivot_checked_solution(bigMatrix, exoVector, factor,
+                                            evidence = balancing)
+        names(candidate) = colnames(bigMatrix)
+        phase = "candidate-acceptance"
+        .legacy_check_solution(bigMatrix, candidate, exoVector)
+        lastDiagnostics$balancing <<- .balancing_result(balancing, TRUE)
+        candidate
+      }, error = function(error) {
+        failure = .gemodelr_solve_condition(
+          error, "legacy", lastDiagnostics$requested_backend,
+          primary_class = "GEModelR_numerical_error",
+          failure_phase = phase,
+          accepted_numerical_state = FALSE,
+          retryable_postsim = FALSE,
+          remediation = list(
+            action = "Check the closure for dependent constraints and review equation scaling"
+          )
+        )
+        failure$diagnostic_evidence$balancing = .balancing_result(balancing, FALSE)
+        stop(failure)
+      })
       return(iterationSolution)
     },
     solveModel = function(iter = 3, steps = c(1,3),
@@ -999,6 +1053,7 @@ GEModel = setRefClass(
         elapsed = proc.time()[[3L]] - solve_started
         peak = sparse_gc_bytes()
         list(
+          balancing = lastDiagnostics$balancing,
           true_residual_history = list(),
           residual_evidence = list(
             available = FALSE,

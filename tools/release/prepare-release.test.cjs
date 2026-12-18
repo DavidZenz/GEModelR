@@ -761,3 +761,79 @@ test("a timed out archive check is retained as a failure without installation", 
     assert.equal(assessment.exit_status, null);
   });
 });
+
+function publicFixture(directory) {
+  const base = path.join(directory, "published");
+  fs.mkdirSync(base);
+  git(base, ["init", "--quiet"]);
+  git(base, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  git(base, ["config", "user.name", "Publisher"]);
+  git(base, ["config", "user.email", "publisher@example.invalid"]);
+  fs.writeFileSync(path.join(base, "DESCRIPTION"), "Package: GEModelR\nVersion: 0.0.9\n");
+  fs.writeFileSync(path.join(base, "obsolete"), "previous release");
+  git(base, ["add", "."]);
+  git(base, ["commit", "--quiet", "-m", "published"]);
+  git(base, ["tag", "-a", "v0.0.9", "-m", "prior tag"]);
+  git(base, ["commit", "--quiet", "--allow-empty", "-m", "public followup"]);
+  return { base, parent: git(base, ["rev-parse", "HEAD"]) };
+}
+
+test("a repeat snapshot appends to the pinned public tip with its annotated tags intact", () => {
+  candidateFixture(({ directory, repository, output }) => {
+    const { base, parent } = publicFixture(directory);
+    const tag = git(base, ["rev-parse", "v0.0.9"]);
+    const selected = git(repository, ["rev-parse", "HEAD"]);
+    assert.equal(prepare(repository, output).status, 0);
+    const args = ["stage-public-source", "--packet", output, "--public-base", base, "--public-parent", parent];
+    const result = run(repository, args);
+    assert.equal(result.status, 0, result.stderr);
+    const staged = path.join(output, "private/public-source");
+    assert.equal(git(staged, ["show", "-s", "--format=%P", "HEAD"]), parent);
+    assert.equal(git(staged, ["rev-parse", "v0.0.9"]), tag);
+    assert.equal(git(staged, ["remote"]), "");
+    assert.equal(git(base, ["rev-parse", "HEAD"]), parent);
+    assert.equal(git(base, ["status", "--porcelain"]), "");
+    assert.equal(fs.existsSync(path.join(staged, "obsolete")), false);
+    assert.equal(spawnSync("git", ["cat-file", "-e", selected], { cwd: staged }).status, 1);
+    assert.equal(run(repository, ["verify", "--packet", output]).status, 0);
+    git(staged, ["tag", "-f", "v0.0.9"]);
+    assert.equal(run(repository, ["verify", "--packet", output]).status, 1);
+  });
+});
+
+test("repeat staging rejects an incomplete request, dirty or changed public tip and development history", () => {
+  candidateFixture(({ directory, repository, output }) => {
+    const { base, parent } = publicFixture(directory);
+    assert.equal(prepare(repository, output).status, 0);
+    const stage = (...options) => run(repository, ["stage-public-source", "--packet", output, ...options]);
+    assert.match(stage("--public-base", base).stderr, /INVALID_PUBLIC_PARENT/);
+    assert.match(stage("--public-parent", parent).stderr, /INVALID_PUBLIC_PARENT/);
+    const attempt = (id = parent) => stage("--public-base", base, "--public-parent", id);
+    assert.match(attempt("a".repeat(40)).stderr, /INVALID_PUBLIC_PARENT/);
+    fs.appendFileSync(path.join(base, "DESCRIPTION"), "dirty\n");
+    assert.match(attempt().stderr, /INVALID_PUBLIC_PARENT/);
+    git(base, ["checkout", "--", "DESCRIPTION"]);
+    git(base, ["tag", "v0.1.0"]);
+    assert.match(attempt().stderr, /INVALID_PUBLIC_TAG/);
+    git(base, ["tag", "-d", "v0.1.0"]);
+    fs.mkdirSync(path.join(base, ".planning"));
+    fs.writeFileSync(path.join(base, ".planning/private.txt"), "review");
+    git(base, ["add", "."]);
+    git(base, ["commit", "-m", "private review"]);
+    assert.match(attempt(git(base, ["rev-parse", "HEAD"])).stderr, /PRIVATE_HISTORY_INCLUDED/);
+    assert.equal(run(repository, ["verify", "--packet", output]).status, 0);
+  });
+});
+
+test("the release URL probe cannot silently skip README validation without Pandoc", () => {
+  fixture(({ repository }) => {
+    fs.writeFileSync(path.join(repository, "README.md"), "[Package](https://example.invalid/)");
+    const script = path.join(__dirname, "../ci/check-release-urls.R");
+    const result = spawnSync("Rscript", ["--vanilla", "-e",
+      'Sys.setenv(PATH=tempdir()); source(commandArgs(TRUE)[2L])', repository, script],
+    { encoding: "utf8", env: { ...process.env, _R_CHECK_CRAN_INCOMING_: "true",
+      _R_CHECK_CRAN_INCOMING_REMOTE_: "true", _R_CHECK_CRAN_INCOMING_SKIP_URL_CHECKS_IF_REMOTE_: "false" } });
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { status: "unavailable", reason: "URL_CHECK_MARKDOWN_UNAVAILABLE" });
+  });
+});

@@ -19,7 +19,9 @@ benchmark_gate_test_process = function(command, arguments = character(),
 benchmark_gate_source_root = function() {
   candidates = c(
     testthat::test_path("..", ".."),
-    testthat::test_path("..", "..", "00_pkg_src", "GEModelR")
+    testthat::test_path("..", "..", "00_pkg_src", "GEModelR"),
+    # A directory check has the installed drivers but no 00_pkg_src.
+    find.package("GEModelR", quiet = TRUE)
   )
   candidates = candidates[vapply(candidates, function(path) {
     file.exists(file.path(path, "DESCRIPTION")) &&
@@ -28,7 +30,7 @@ benchmark_gate_source_root = function() {
        dir.exists(file.path(path, "inst", "benchmarks")))
   }, logical(1L))]
   if (!length(candidates)) {
-    stop("GEModelR source tree is unavailable", call. = FALSE)
+    stop("GEModelR benchmark drivers are unavailable", call. = FALSE)
   }
   normalizePath(candidates[[1L]], winslash = "/", mustWork = TRUE)
 }

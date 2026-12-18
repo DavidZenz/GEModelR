@@ -136,11 +136,12 @@ test_that("proposal and check modes cannot mutate accepted canonical artifacts",
   expect_false(clean$clean)
   changed = refresh$phase02_diff_frame(canonical, proposal)
   changed = changed[changed$status != "unchanged", , drop = FALSE]
-  expect_equal(nrow(changed), 4L)
+  expect_equal(nrow(changed), 5L)
   expect_identical(sort(unique(changed$artifact)), "fingerprints.dcf")
   expect_setequal(
     changed$key,
-    c("Source-Fingerprint", "Source-File-Count", "Package-Name", "Package-Signature")
+    c("Source-Fingerprint", "Source-File-Count", "Package-Name", "Package-Version",
+      "Package-Signature")
   )
   expect_true(all(changed$status == "changed"))
 
@@ -151,11 +152,7 @@ test_that("proposal and check modes cannot mutate accepted canonical artifacts",
   )
   expect_true(original$clean)
   expect_true(original$original_acceptance_verified)
-  expect_silent(refresh$phase02_check_migration_source(
-    root = root, canonical_dir = canonical,
-    map_path = file.path(root, "inst", "migration",
-                         "benchmark-identity-map.dcf")
-  ))
+  expect_silent(reviewedPhase02Tool()$phase02_check_migration_source())
   expect_identical(
     before,
     vapply(
@@ -449,7 +446,7 @@ test_that("source fingerprint ordering is locale independent", {
 
 test_that("migration identity map has a strict reviewed schema", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   map = refresh$phase02_load_identity_map()
 
   expect_identical(names(map), refresh$phase02_identity_map_fields())
@@ -499,7 +496,7 @@ test_that("migration identity map has a strict reviewed schema", {
 
 test_that("current source identity review binds the exact refreshed evidence", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   root = refresh$phase02_repository_root()
   record = read.dcf(file.path(root, "inst", "migration",
                               "source-identity-review.dcf"))[1L, ]
@@ -531,7 +528,7 @@ test_that("current source identity review binds the exact refreshed evidence", {
 
 test_that("migration source gate accepts identity-only substitutions", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   map = refresh$phase02_load_identity_map()
   source = tempfile("phase02-identity-source-")
   copy_phase02_source_scope(refresh, source)
@@ -553,7 +550,7 @@ test_that("migration source gate accepts identity-only substitutions", {
 
 test_that("migration source gate rejects every non-identity contract drift", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   map = refresh$phase02_load_identity_map()
   mutations = list(
     algorithm = c(
@@ -601,7 +598,7 @@ test_that("migration source gate rejects every non-identity contract drift", {
 
 test_that("migration comparison rejects schema and canonical evidence drift", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   map = refresh$phase02_load_identity_map()
   canonical = tempfile("phase02-migration-canonical-")
   observed = tempfile("phase02-migration-observed-")
@@ -642,7 +639,7 @@ test_that("migration comparison rejects schema and canonical evidence drift", {
 
 test_that("migration check is read-only and independent of acceptance", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   canonical = refresh$phase02_canonical_dir()
   before = vapply(
     c(refresh$phase02_stable_artifact_names(), "ACCEPTANCE.md"),
@@ -665,7 +662,7 @@ test_that("accepted Phase 2 bytes have independent SHA-256 evidence", {
   tool_path = phase02_cli_path("check_identity_migration.R")
   tool = new.env(parent = globalenv())
   sys.source(tool_path, envir = tool)
-  root = tool$identity_repository_root()
+  root = reviewedSource()
   registry = tool$identity_load_historical_registry(root = root)
   immutable = registry[startsWith(registry$Category, "immutable-"), ,
                        drop = FALSE]
@@ -690,7 +687,7 @@ test_that("accepted Phase 2 bytes have independent SHA-256 evidence", {
   )
   expect_true(all(vapply(seq_len(nrow(immutable)), function(index) {
     identical(
-      tool$identity_hash_file(file.path(root, immutable$Path[[index]])),
+      tool$identity_hash_file(file.path(tool$identity_repository_root(), immutable$Path[[index]])),
       immutable$`Byte-Digest`[[index]]
     )
   }, logical(1))))
@@ -747,7 +744,7 @@ test_that("acceptance publication is locked and rolls back atomically", {
 
 test_that("metadata count changes require the exact reviewed source transition", {
   phase02_require_source_tree()
-  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh = reviewedPhase02Tool()
   root = refresh$phase02_repository_root()
   map = refresh$phase02_load_identity_map(root = root)
   canonical = refresh$phase02_canonical_dir(root)

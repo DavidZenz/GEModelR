@@ -40,8 +40,12 @@ static std::vector<int> tablo_parallel_positions(SEXP value_sexp, int upper,
   std::vector<int> result(value.size());
   std::vector<unsigned char> seen(upper, 0);
   for (R_xlen_t id = 0; id < value.size(); ++id) {
-    int position = value[id] - 1;
-    if (position < 0 || position >= upper || seen[position]) {
+    int item = value[id];
+    if (item < 1 || item > upper) {
+      Rcpp::stop("%s contains invalid or duplicate positions", name);
+    }
+    int position = item - 1;
+    if (seen[position]) {
       Rcpp::stop("%s contains invalid or duplicate positions", name);
     }
     seen[position] = 1;
@@ -95,53 +99,15 @@ static bool tablo_parallel_fill(const TabloCscView &right,
 
 static bool tablo_parallel_solve(const TabloSparseLUView &factor,
                                  double *values, int nrhs,
-                                 std::vector<double> *workspace) {
-  const int n = factor.n;
-  workspace->resize(static_cast<std::size_t>(n) * nrhs);
-  for (int rhs = 0; rhs < nrhs; ++rhs) {
-    for (int row = 0; row < n; ++row) {
-      (*workspace)[row + static_cast<std::size_t>(n) * rhs] =
-        values[factor.p[row] + static_cast<std::size_t>(n) * rhs];
+                                 std::vector<double> *workspace) noexcept {
+  for (int first = 0; first < nrhs;) {
+    int width = std::min(tablo_sparse_lu_rhs_tile, nrhs - first);
+    if (tablo_sparse_lu_solve_tile(
+          factor, values + static_cast<std::size_t>(factor.n) * first,
+          width, workspace->data()) != TabloSparseLUStatus::ok) {
+      return false;
     }
-  }
-  for (int column = 0; column < n; ++column) {
-    for (int rhs = 0; rhs < nrhs; ++rhs) {
-      (*workspace)[column + static_cast<std::size_t>(n) * rhs] /=
-        factor.diagonal_l[column];
-    }
-    for (int position = factor.L.p[column];
-         position < factor.L.p[column + 1]; ++position) {
-      int row = factor.L.i[position];
-      if (row <= column) continue;
-      for (int rhs = 0; rhs < nrhs; ++rhs) {
-        (*workspace)[row + static_cast<std::size_t>(n) * rhs] -=
-          factor.L.x[position] *
-          (*workspace)[column + static_cast<std::size_t>(n) * rhs];
-      }
-    }
-  }
-  for (int column = n - 1; column >= 0; --column) {
-    for (int rhs = 0; rhs < nrhs; ++rhs) {
-      (*workspace)[column + static_cast<std::size_t>(n) * rhs] /=
-        factor.diagonal_u[column];
-    }
-    for (int position = factor.U.p[column];
-         position < factor.U.p[column + 1]; ++position) {
-      int row = factor.U.i[position];
-      if (row >= column) continue;
-      for (int rhs = 0; rhs < nrhs; ++rhs) {
-        (*workspace)[row + static_cast<std::size_t>(n) * rhs] -=
-          factor.U.x[position] *
-          (*workspace)[column + static_cast<std::size_t>(n) * rhs];
-      }
-    }
-  }
-  for (int rhs = 0; rhs < nrhs; ++rhs) {
-    for (int row = 0; row < n; ++row) {
-      double value = (*workspace)[row + static_cast<std::size_t>(n) * rhs];
-      if (!std::isfinite(value)) return false;
-      values[factor.q[row] + static_cast<std::size_t>(n) * rhs] = value;
-    }
+    first += width;
   }
   return true;
 }
@@ -210,9 +176,12 @@ Rcpp::List GEModelR_schur_accumulate_batch_parallel(
   std::vector<int> batch(batch_regions_sexp.size());
   std::vector<unsigned char> seen(regions.size(), 0);
   for (R_xlen_t id = 0; id < batch_regions_sexp.size(); ++id) {
-    int region = batch_regions_sexp[id] - 1;
-    if (region < 0 || region >= static_cast<int>(regions.size()) ||
-        seen[region]) {
+    int item = batch_regions_sexp[id];
+    if (item < 1 || static_cast<std::size_t>(item) > regions.size()) {
+      Rcpp::stop("batch_regions contains invalid or duplicate ids");
+    }
+    int region = item - 1;
+    if (seen[region]) {
       Rcpp::stop("batch_regions contains invalid or duplicate ids");
     }
     seen[region] = 1;
@@ -229,14 +198,51 @@ Rcpp::List GEModelR_schur_accumulate_batch_parallel(
     );
   }
   std::vector<TabloParallelCounter> counters(batch.size());
-  int effective = std::min<int>(threads, std::max<std::size_t>(1, batch.size()));
+  if (batch.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    Rcpp::stop("batch_regions is too large");
+  }
+  int effective = std::min(threads, std::max(1, static_cast<int>(batch.size())));
+#ifdef _OPENMP
+  effective = std::min(effective, omp_get_max_threads());
+#if _OPENMP >= 200805
+  effective = std::min(effective, omp_get_thread_limit());
+#endif
+#endif
+  int actual_threads = 1;
+  std::size_t max_local = 0, max_width = 0;
+  for (std::size_t block = 0; block < factor_views.size(); ++block) {
+    max_local = std::max(max_local, static_cast<std::size_t>(factor_views[block].n));
+  }
+  for (std::size_t id = 0; id < batch.size(); ++id) {
+    max_width = std::max(max_width, std::min(
+      static_cast<std::size_t>(panel_size), regions[batch[id]].size()
+    ));
+  }
+  tablo_checked_product(max_local, max_width, "parallel Schur panel");
+  std::vector<std::vector<double> > panels(effective), workspaces(effective);
+  // Allocate on the R thread: allocation failures must never escape an
+  // OpenMP worker. Each worker reuses its buffers across assigned regions.
+  for (int worker = 0; worker < effective; ++worker) {
+    panels[worker].resize(max_local * max_width);
+    workspaces[worker].resize(max_local * std::min(
+      max_width, static_cast<std::size_t>(tablo_sparse_lu_rhs_tile)
+    ));
+  }
+  Rcpp::checkUserInterrupt();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(effective)
 #endif
   for (int batch_id = 0; batch_id < static_cast<int>(batch.size()); ++batch_id) {
     const int region = batch[batch_id];
-    std::vector<double> panel;
-    std::vector<double> workspace;
+    int worker = 0;
+#ifdef _OPENMP
+    worker = omp_get_thread_num();
+    // Exactly one iteration records the runtime team size. Read it only
+    // after the implicit barrier, as OpenMP can shrink a requested team.
+    if (batch_id == 0) actual_threads = omp_get_num_threads();
+#endif
+    std::vector<double> &panel = panels[worker];
+    std::vector<double> &workspace = workspaces[worker];
     TabloParallelCounter &counter = counters[batch_id];
     for (std::size_t block = 0; block < factor_views.size(); ++block) {
       const TabloSparseLUView &factor = factor_views[block];
@@ -256,7 +262,8 @@ Rcpp::List GEModelR_schur_accumulate_batch_parallel(
         counter.extract += tablo_parallel_elapsed(started);
         counter.peak = std::max(
           counter.peak,
-          static_cast<std::size_t>(factor.n) * width * sizeof(double) * 2
+          (static_cast<std::size_t>(factor.n) * width +
+            tablo_sparse_lu_workspace_size(factor.n, width)) * sizeof(double)
         );
         if (!nonzero) {
           ++counter.skipped;
@@ -298,6 +305,7 @@ Rcpp::List GEModelR_schur_accumulate_batch_parallel(
       }
     }
   }
+  Rcpp::checkUserInterrupt();
   for (std::size_t id = 0; id < counters.size(); ++id) {
     if (!counters[id].valid) {
       Rcpp::stop("Parallel sparse triangular solve produced non-finite values");
@@ -339,7 +347,7 @@ Rcpp::List GEModelR_schur_accumulate_batch_parallel(
     Rcpp::Named("multiply_accumulate_seconds") = multiply,
     Rcpp::Named("peak_panel_buffer_bytes") =
       static_cast<double>(peak) * effective,
-    Rcpp::Named("threads_effective") = effective
+    Rcpp::Named("threads_effective") = actual_threads
   );
   return Rcpp::List::create(
     Rcpp::Named("regional") = regional_output,

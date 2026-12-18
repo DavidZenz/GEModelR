@@ -24,7 +24,7 @@ check the source archive so validation covers the package users install.
 R CMD INSTALL .
 Rscript --vanilla -e 'testthat::test_local(filter = "public-solver-contract")'
 R CMD build .
-R CMD check --no-manual GEModelR_0.1.0.tar.gz
+R CMD check --no-manual GEModelR_0.2.0.tar.gz
 ```
 
 For solver changes, include the applicable sparse-core, backend, numerical

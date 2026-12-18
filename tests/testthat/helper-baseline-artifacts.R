@@ -106,3 +106,47 @@ mutate_phase02_source = function(root, relative, old, new) {
   write_phase02_source_text(text, path)
   invisible(root)
 }
+
+# A historical claim is checked against its complete reviewed source. Never
+# install old implementation fragments into the active package or its checkout.
+reviewedSource = local({
+  cache = new.env(parent = emptyenv())
+  revisions = c(
+    native = "198e5ebf810a93181fe7ceb7466adde5cb53b4ca",
+    ledger = "1901e6043336725492ee73f034992ee58298cbd8",
+    serializer = "d9be31609096e79485b52840b8a826f7c5938e4a",
+    migration = "d4e8ed0d16df483357a0f32ca441917fe7755ab7"
+  )
+  function(record = "migration") {
+    sha = revisions[[record]]
+    if (!is.null(cache[[sha]])) return(cache[[sha]])
+    source = normalizePath(testthat::test_path("..", ".."), mustWork = TRUE)
+    available = file.exists(file.path(source, ".git")) &&
+      system2("git", shQuote(c("-C", source, "cat-file", "-e", paste0(sha, "^{commit}"))),
+              stdout = FALSE, stderr = FALSE) == 0L
+    testthat::skip_if_not(available, "Historical checks require development Git history")
+    target = tempfile("reviewed-source-")
+    git = function(...) {
+      result = suppressWarnings(system2("git", shQuote(c(...)), stdout = TRUE,
+                                        stderr = TRUE))
+      if (!is.null(attr(result, "status"))) {
+        stop("Cannot replay reviewed source ", sha, ". Check development history.")
+      }
+      result
+    }
+    git("clone", "--quiet", "--shared", "--no-checkout", source, target)
+    git("-C", target, "checkout", "--quiet", "--detach", sha)
+    stopifnot(identical(git("-C", target, "rev-parse", "HEAD"), sha),
+              !length(git("-C", target, "status", "--porcelain")))
+    cache[[sha]] = target
+    target
+  }
+})
+
+reviewedPhase02Tool = function() {
+  refresh = load_phase02_tool("refresh_phase02_baselines.R")
+  refresh$phase02_script_path = file.path(
+    reviewedSource(), "tools", "refresh_phase02_baselines.R"
+  )
+  refresh
+}

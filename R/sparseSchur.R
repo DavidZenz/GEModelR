@@ -195,7 +195,7 @@ sparse_schur_factor_block = function(A, rows, columns, lu_order = 3L,
   factor_warning = NULL
   factor = tryCatch(
     withCallingHandlers(
-      Matrix::lu(block, order = lu_order),
+      .checked_block_lu(block, lu_order),
       warning = function(warning) {
         factor_warning <<- conditionMessage(warning)
         invokeRestart("muffleWarning")
@@ -247,7 +247,7 @@ sparse_schur_build = function(A, row_group, column_group,
   input = sparse_schur_validate_input(A, numeric(nrow(A)),
                                       row_group, column_group)
   matching = match.arg(matching)
-  lu_order = as.integer(lu_order)[1L]
+  lu_order = .sparse_integer_control(lu_order)
   if (is.na(lu_order) || lu_order < 0L || lu_order > 3L) {
     stop("lu_order must be an integer from 0 through 3", call. = FALSE)
   }
@@ -423,7 +423,7 @@ sparse_schur_reuse_structure = function(system, A,
   if (length(A@x) && any(!is.finite(A@x))) {
     stop("A contains non-finite coefficients", call. = FALSE)
   }
-  lu_order = as.integer(lu_order)[1L]
+  lu_order = .sparse_integer_control(lu_order)
   if (is.na(lu_order) || lu_order < 0L || lu_order > 3L) {
     stop("lu_order must be an integer from 0 through 3", call. = FALSE)
   }
@@ -538,9 +538,9 @@ sparse_schur_fgmres = function(system, rhs, x0 = NULL, restart = 30L,
   if (length(rhs) != n || any(!is.finite(rhs))) {
     stop("Schur rhs must be a finite separator-length vector", call. = FALSE)
   }
-  restart = as.integer(restart)[1L]
-  max_iterations = as.integer(max_iterations)[1L]
-  true_residual_frequency = as.integer(true_residual_frequency)[1L]
+  restart = .sparse_integer_control(restart)
+  max_iterations = .sparse_integer_control(max_iterations)
+  true_residual_frequency = .sparse_integer_control(true_residual_frequency)
   if (is.na(restart) || restart < 1L || is.na(max_iterations) ||
       max_iterations < 1L || is.na(true_residual_frequency) ||
       true_residual_frequency < 1L) {
@@ -560,13 +560,13 @@ sparse_schur_fgmres = function(system, rhs, x0 = NULL, restart = 30L,
     stop("x0 must be a finite separator-length vector", call. = FALSE)
   }
   original_rhs = as.numeric(rhs)
-  # Normalize large RHS vectors before Arnoldi. The norm of the original
-  # RHS may exceed the double range; the solution entries can still be finite.
-  solve_scale = max(1, abs(rhs))
+  # Normalize tiny and large right hand sides before Arnoldi.
+  solve_scale = max(0, abs(rhs))
+  if (solve_scale == 0) solve_scale = 1
   rhs = original_rhs / solve_scale
   x = as.numeric(x0) / solve_scale
   relative_norm = function(value) {
-    sparse_relative_l2(value, rhs, absolute_floor = 1 / solve_scale)
+    sparse_relative_l2(value, rhs)
   }
   apply_operator = function(value) {
     result = if (inherits(system, "sparseExactSchurSystem")) {
@@ -803,16 +803,10 @@ sparse_schur_solve = function(A, rhs, row_group, column_group,
     sparse_schur_block_multiply(
       system, system$columns, local_rhs_solution, system$separator_rows
     )
-  full_rhs_scale = max(1, sparse_schur_norm(input$rhs))
-  reduced_rhs_scale = max(1, sparse_schur_norm(reduced_rhs))
-  log_scale = function(value) {
-    parts = sparse_l2_parts(value)
-    if (parts$scale == 0) 0 else
-      max(0, log(parts$scale) + log(parts$unit))
-  }
-  reduced_tolerance = tolerance * exp(min(
-    0, log_scale(input$rhs) - log_scale(reduced_rhs)
-  ))
+  full_rhs_scale = sparse_schur_norm(input$rhs)
+  reduced_rhs_scale = sparse_schur_norm(reduced_rhs)
+  growth = max(1, sparse_relative_l2(reduced_rhs, input$rhs))
+  reduced_tolerance = tolerance / growth
   if (!is.finite(reduced_tolerance) || reduced_tolerance <= 0) {
     stop("Reduced Schur tolerance cannot be represented", call. = FALSE)
   }

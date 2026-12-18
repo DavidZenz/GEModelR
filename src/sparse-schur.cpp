@@ -36,8 +36,12 @@ static std::vector<int> tablo_positions(SEXP value_sexp, int upper,
   std::vector<int> result(value.size());
   std::vector<unsigned char> seen(upper, 0);
   for (R_xlen_t id = 0; id < value.size(); ++id) {
-    int position = value[id] - 1;
-    if (position < 0 || position >= upper || seen[position]) {
+    int item = value[id];
+    if (item < 1 || item > upper) {
+      Rcpp::stop("%s contains invalid or duplicate positions", name);
+    }
+    int position = item - 1;
+    if (seen[position]) {
       Rcpp::stop("%s contains invalid or duplicate positions", name);
     }
     seen[position] = 1;
@@ -203,13 +207,15 @@ Rcpp::List GEModelR_schur_accumulate_global(
         panel_size, global.size() - first
       ));
       ++counter.panels_inspected;
+      Rcpp::checkUserInterrupt();
       std::chrono::steady_clock::time_point started =
         std::chrono::steady_clock::now();
       bool nonzero = tablo_fill_panel(right, global, first, width, &panel);
       counter.extract_seconds += tablo_elapsed(started);
       counter.peak_buffer_bytes = std::max(
         counter.peak_buffer_bytes,
-        static_cast<std::size_t>(factor.n) * width * sizeof(double) * 2
+        (static_cast<std::size_t>(factor.n) * width +
+          tablo_sparse_lu_workspace_size(factor.n, width)) * sizeof(double)
       );
       if (!nonzero) {
         ++counter.zero_panels_skipped;
@@ -302,9 +308,12 @@ Rcpp::List GEModelR_schur_accumulate_batch(
   std::vector<int> batch(batch_regions_sexp.size());
   std::vector<unsigned char> seen(regions.size(), 0);
   for (R_xlen_t id = 0; id < batch_regions_sexp.size(); ++id) {
-    int region = batch_regions_sexp[id] - 1;
-    if (region < 0 || region >= static_cast<int>(regions.size()) ||
-        seen[region]) {
+    int item = batch_regions_sexp[id];
+    if (item < 1 || static_cast<std::size_t>(item) > regions.size()) {
+      Rcpp::stop("batch_regions contains invalid or duplicate ids");
+    }
+    int region = item - 1;
+    if (seen[region]) {
       Rcpp::stop("batch_regions contains invalid or duplicate ids");
     }
     seen[region] = 1;
@@ -333,6 +342,7 @@ Rcpp::List GEModelR_schur_accumulate_batch(
           panel_size, regions[region].size() - first
         ));
         ++counter.panels_inspected;
+        Rcpp::checkUserInterrupt();
         std::chrono::steady_clock::time_point started =
           std::chrono::steady_clock::now();
         bool nonzero = tablo_fill_panel(
@@ -341,7 +351,8 @@ Rcpp::List GEModelR_schur_accumulate_batch(
         counter.extract_seconds += tablo_elapsed(started);
         counter.peak_buffer_bytes = std::max(
           counter.peak_buffer_bytes,
-          static_cast<std::size_t>(factor.n) * width * sizeof(double) * 2
+          (static_cast<std::size_t>(factor.n) * width +
+            tablo_sparse_lu_workspace_size(factor.n, width)) * sizeof(double)
         );
         if (!nonzero) {
           ++counter.zero_panels_skipped;

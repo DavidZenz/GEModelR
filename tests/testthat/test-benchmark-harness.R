@@ -85,6 +85,12 @@ benchmark_fixture_frame <- function(run_id, threads, pair_signature,
 test_that("benchmark driver lookup is installed-first with source fallback", {
   name <- "run_gtap12a_sweep.R"
   source <- benchmark_source_script_path(name)
+  if (!nzchar(source)) {
+    # Installed-only tests can still exercise the fallback against the
+    # packaged driver and the independent installed sentinel below.
+    source <- normalizePath(system.file("benchmarks", name, package = "GEModelR",
+                                        mustWork = TRUE), mustWork = TRUE)
+  }
   expect_true(nzchar(source))
 
   installed <- tempfile("GEModelR-installed-benchmark-")

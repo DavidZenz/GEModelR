@@ -99,3 +99,39 @@ For package-name, option, and saved-state replacements from `tabloToR`, use the
 from the [canonical repository](https://github.com/DavidZenz/GEModelR), while
 the configured pkgdown GitHub Pages site has not yet been deployed. Backend
 selection does not change the package identity migration.
+
+## Matrix ordering and repeated scenarios
+
+An explicit `options(GEModelR.sparse.lu_order = 3L)` fixes the ordering.
+With automatic selection enabled, Matrix can use order 2 for a standard
+GTAP v7 closure with singleton reduction, 16–23 regions, 4–6 commodities,
+40,000–46,000 unknowns and 3.8–4 nonzeros per row on average. A second
+range of 4.30–4.45 nonzeros per row applies only to the measured layouts
+16 × 6, 17 × 6, 19 × 5, 22 × 4 and 23 × 4 (regions × commodities).
+Both ranges require the GTAP trade and price variables. Swapped closures
+and other layouts retain order 3. Set `GEModelR.sparse.auto_order = FALSE`
+to disable automatic selection. After a Matrix solve with `diagnostics = TRUE`,
+inspect `lu_order` and `lu_order_reason` under
+`model$lastDiagnostics$capability_evidence`.
+
+An LU ordering controls fill and timing. It cannot resolve a dependent
+closure. Check the numeraire and rank, remove dependent targets and inspect
+the original equation units before retrying a rejected solve. The optional
+`screenClosure()` example in the quota guide tests a small inverse design.
+
+Use `estimateMemory("sparse", postsim = FALSE, backend = "StructuredSchur")`
+on the loaded model to assess a direct structured run. Choose this backend
+explicitly for a compatible layout. Compare against Matrix on a smaller
+aggregation before scaling up. Preflight accounts for simultaneous storage,
+including a possible balanced retry on Matrix. The structured paths also
+check the surviving system and reconstruction records after elimination.
+Detailed diagnostics expose `solver_diagnostics$reduced_memory`.
+The initial budget check still applies. Sparse fill, R allocations and
+allocator overhead can make process memory differ from the estimate.
+
+For repeated sparse solves, `options(GEModelR.sparse.cache_positions = TRUE)`
+allows the vectorized emitter to reuse positions on models with up to one
+million candidate triplets. This trades memory for potentially faster assembly.
+Inspect `model$lastDiagnostics$emission_cache` with diagnostics enabled.
+Guards, coefficient values and shocks are evaluated again. A closure change
+or data reload clears the plan. Checkpoints exclude the plan.

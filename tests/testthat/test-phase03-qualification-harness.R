@@ -264,12 +264,8 @@ test_that("full-suite expression uses parse-safe ASCII string delimiters", {
 
 test_that("Phase 2 qualification accepts only reviewed identity migration", {
   tool = loadQualificationHarness()
-  source = dirname(dirname(qualificationHarnessPath()))
-  refresh = new.env(parent = globalenv())
-  sys.source(
-    file.path(source, "inst", "tools", "refresh_phase02_baselines.R"),
-    envir = refresh
-  )
+  source = reviewedSource()
+  refresh = reviewedPhase02Tool()
   map = refresh$phase02_load_identity_map(root = source)
   source_state = refresh$phase02_validate_identity_source(source, map)
   canonical = refresh$phase02_canonical_dir(source)

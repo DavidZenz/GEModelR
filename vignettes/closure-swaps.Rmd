@@ -1,0 +1,55 @@
+---
+title: "Swap individual closure coordinates"
+author: "GEModelR maintainers"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{Swap individual closure coordinates}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+A closure determines which variables you set and which variables the model
+solves for. In this example a price change moves demand in each region.
+Only the southern region has a quantity target. Its price must adjust.
+
+```{r}
+path = tempfile(fileext = ".tab")
+writeLines(c(
+  "Set reg (north,south,east);",
+  "Variable (all,r,reg) price(r);",
+  "Variable (all,r,reg) demand(r);",
+  "Equation market (all,r,reg) demand(r) = -2 * price(r);"
+), path)
+model = GEModelR::GEModel$new()
+model$loadTablo(path)
+model$setClosure("price")
+model$loadData(list(), engine = "sparse")
+model$swapClosure('price["south"]', 'demand["south"]')
+model$setShocks(c('price["north"]' = 1, 'demand["south"]' = -6))
+model$solveModel(iter = 1, steps = 1, engine = "sparse")
+model$solution
+stopifnot(abs(model$data$price["south"] - 3) < 1e-10)
+```
+
+The first argument becomes endogenous and the second becomes exogenous.
+Use `name[]` for a scalar. To change several cells, pass equally long vectors
+of coordinate labels. A repeated coordinate, invalid label, reversed role
+or nonzero shock on a coordinate becoming endogenous rejects the entire
+request. The number of unknowns stays fixed, but a poor choice of closure
+can still make the system singular.
+
+```{r}
+model$setShocks(NULL)
+model$swapClosure('demand["south"]', 'price["south"]')
+model$swapClosure(c("price[north]", "price[east]"),
+                  c("demand[north]", "demand[east]"))
+model$setClosure("price")
+```
+
+The legacy engine uses the same calls. Select `"legacy"` for both data
+loading and solving. Always pass whole variable names to `setClosure()`.
+That method and `loadData()` clear swaps. To resume with swaps intact, use
+`saveState()` and `loadState()`. A swapped checkpoint requires a reader
+that understands schema version 2.

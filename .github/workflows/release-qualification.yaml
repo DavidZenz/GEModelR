@@ -52,7 +52,9 @@ jobs:
         uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
         with:
           packages: deps::.
-          extra-packages: any::rcmdcheck
+          extra-packages: |
+            any::rcmdcheck
+            any::xml2
           cache: false
 
       - name: Verify authoritative license evidence

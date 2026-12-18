@@ -27,3 +27,15 @@ nativeOpenmpCapabilities = function(
   }
   capabilities
 }
+
+expectOpenmpBatchThreads = function(actual, capabilities) {
+  limit = min(2L, capabilities$max_threads)
+  # A local OpenMP runtime may reduce its team below the requested size.
+  # The controlled two-worker CI job must still exercise both workers.
+  if (isTRUE(capabilities$dynamic_threads) && is.null(nativeOpenmpExpectation())) {
+    expect_type(actual, "integer")
+    expect_true(actual %in% seq_len(limit))
+  } else {
+    expect_identical(actual, limit)
+  }
+}

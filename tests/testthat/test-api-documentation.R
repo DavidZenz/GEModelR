@@ -27,7 +27,9 @@ test_that("generated help covers the deliberate GEModel API", {
 
   help_text <- paste(rd_text(package_rd), rd_text(class_rd))
   supported_methods <- c(
-    "loadTablo", "loadData", "setShocks", "setClosure",
+    "loadTablo", "loadData", "setShocks", "setClosure", "swapClosure",
+    "gtap", "setStandardClosure", "checkBalance", "tariffShock",
+    "removeTariff", "collectResults", "updatedDatabase",
     "setMemoryBudget", "estimateMemory", "solveModel", "retryPostsim",
     "saveState", "loadState"
   )
@@ -37,6 +39,7 @@ test_that("generated help covers the deliberate GEModel API", {
   )
   option_defaults <- c(
     "GEModelR.sparse.lu_order", "GEModelR.sparse.suite_sparse_ordering",
+    "GEModelR.sparse.cache_positions", "GEModelR.sparse.auto_order",
     "GEModelR.sparse.structured_residual_tolerance",
     "GEModelR.sparse.elimination_pivot_tolerance",
     "GEModelR.sparse.schur_region_batch_size",

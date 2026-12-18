@@ -503,7 +503,9 @@ provenance_native_rows <- function(path, relative) {
 
 provenance_rcpp_generators <- function(inventory, root) {
   candidates <- inventory[
-    inventory$language == "C/C++" & !inventory$symbol %in% c("@file", "@generated"),
+    # compileAttributes reads package sources, not installed mirrors.
+    dirname(inventory$path) == "src" & inventory$language == "C/C++" &
+      !inventory$symbol %in% c("@file", "@generated"),
     , drop = FALSE
   ]
   if (!nrow(candidates)) return(character())
@@ -519,7 +521,7 @@ provenance_rcpp_generators <- function(inventory, root) {
       keys <- c(keys, paste(candidates$path[[id]], candidates$symbol[[id]], sep = "::"))
     }
   }
-  sort(unique(keys))
+  sort(unique(keys), method = "radix")
 }
 
 
@@ -594,6 +596,31 @@ provenance_add_git_evidence <- function(inventory, root, include_git) {
   inventory
 }
 
+provenance_file_rows = function(path, relative) {
+  line_count = max(1L, length(readLines(path, warn = FALSE)))
+  extracted <- if (grepl("\\.R$", relative, ignore.case = TRUE)) {
+    provenance_r_rows(path, relative)
+  } else {
+    provenance_native_rows(path, relative)
+  }
+  if (is.null(extracted) || !nrow(extracted)) {
+    language <- if (grepl("\\.R$", relative, ignore.case = TRUE)) "R" else "C/C++"
+    extracted <- data.frame(
+      path = relative,
+      symbol = "@file",
+      language = language,
+      line_start = 1L,
+      line_end = as.integer(line_count),
+      expression_hash = provenance_hash_text(
+        paste(readLines(path, warn = FALSE), collapse = "\n")
+      ),
+      generated_from = "",
+      stringsAsFactors = FALSE
+    )
+  }
+  extracted
+}
+
 provenance_collect_sources <- function(root = ".", include_git = TRUE) {
   root <- normalizePath(root, winslash = "/", mustWork = TRUE)
   files <- provenance_source_files(root)
@@ -603,31 +630,11 @@ provenance_collect_sources <- function(root = ".", include_git = TRUE) {
   generated <- character()
   for (path in files) {
     relative <- provenance_relative_path(path, root)
-    line_count <- max(1L, length(readLines(path, warn = FALSE)))
     if (relative %in% generated_paths) {
       generated <- c(generated, relative)
       next
     }
-    extracted <- if (grepl("\\.R$", relative, ignore.case = TRUE)) {
-      provenance_r_rows(path, relative)
-    } else {
-      provenance_native_rows(path, relative)
-    }
-    if (is.null(extracted) || !nrow(extracted)) {
-      language <- if (grepl("\\.R$", relative, ignore.case = TRUE)) "R" else "C/C++"
-      extracted <- data.frame(
-        path = relative,
-        symbol = "@file",
-        language = language,
-        line_start = 1L,
-        line_end = as.integer(line_count),
-        expression_hash = provenance_hash_text(
-          paste(readLines(path, warn = FALSE), collapse = "\n")
-        ),
-        generated_from = "",
-        stringsAsFactors = FALSE
-      )
-    }
+    extracted <- provenance_file_rows(path, relative)
     rows[[length(rows) + 1L]] <- extracted
   }
   inventory <- if (length(rows)) do.call(rbind, rows) else data.frame(
@@ -689,6 +696,11 @@ provenance_validate_keys <- function(actual, expected) {
   TRUE
 }
 
+provenance_generators_match = function(notes, generators) {
+  expected = paste0("generated-from:", generators)
+  !is.na(notes) & (notes == expected | startsWith(notes, paste0(expected, "; ")))
+}
+
 provenance_build_ledger <- function(inventory, existing = NULL) {
   ledger <- data.frame(
     path = inventory$path,
@@ -721,19 +733,339 @@ provenance_build_ledger <- function(inventory, existing = NULL) {
   }
   new_keys <- provenance_key_frame(ledger)
   old_keys <- provenance_key_frame(existing)
+  if (anyDuplicated(new_keys) || anyDuplicated(old_keys)) {
+    provenance_abort("PROVENANCE_DUPLICATE_KEY")
+  }
   match_id <- match(new_keys, old_keys)
   preserve <- c(
     "classification", "upstream_repository", "upstream_commit", "upstream_path",
-    "contributors", "copyright_holder", "license_basis", "evidence", "reviewer",
-    "review_date", "status", "notes"
+    "first_local_commit", "contributors", "copyright_holder", "license_basis",
+    "evidence", "reviewer", "review_date", "status", "notes"
   )
   found <- !is.na(match_id)
   for (column in preserve) {
     ledger[[column]][found] <- existing[[column]][match_id[found]]
   }
   changed <- found & ledger$expression_hash != existing$expression_hash[match_id]
+  # A previous decision only covers the expression that was reviewed.
+  # Keep the older evidence in the input ledger, including the original trace.
+  changed <- changed | (found & ledger$language != existing$language[match_id])
+  generator_change = found & ledger$symbol == "@generated" &
+    !provenance_generators_match(ledger$notes, inventory$generated_from)
+  metadata_only = generator_change & !changed
+  changed <- changed | generator_change
+  inherited <- changed & ledger$classification == "inherited-identical"
+  ledger$classification[inherited] <- "inherited-modified"
+  ledger$reviewer[changed] <- ""
+  ledger$review_date[changed] <- ""
   ledger$status[changed] <- "hash-changed-review-required"
+  ledger$status[metadata_only] = "metadata-review-required"
+  ledger$evidence[changed] <- sprintf(
+    "source-lines:%d-%d; previous-expression:%s",
+    inventory$line_start[changed], inventory$line_end[changed],
+    existing$expression_hash[match_id[changed]]
+  )
+  ledger$notes[changed] <- "Prior attribution and rights basis require confirmation."
+  generated <- ledger$symbol == "@generated"
+  ledger$notes[changed & generated] <- paste0(
+    "generated-from:", inventory$generated_from[changed & generated]
+  )
+  # Upstream-only terms cannot describe local modifications.
+  ledger$license_basis[inherited] <- ""
+  ledger$copyright_holder[inherited] <- ""
   ledger
+}
+
+provenance_missing = function(value) {
+  is.na(value) | tolower(trimws(value)) %in% c(
+    "", "pending", "unknown", "none", "tbd", "na", "n/a", "<na>", "uncommitted", "not-evaluated",
+    "unreviewed", "unresolved", "not reviewed", "not yet reviewed", "to be confirmed"
+  )
+}
+
+provenance_valid_date = function(value) {
+  parsed = suppressWarnings(as.Date(value, format = "%Y-%m-%d"))
+  !is.na(parsed) & format(parsed, "%Y-%m-%d") == value & parsed <= Sys.Date()
+}
+
+# Read exact committed bytes. In particular, do not reconstruct an approved
+# CSV with write.csv(), which can change its quoting and line endings.
+provenance_blob = function(root, revision, path, destination) {
+  if (!grepl("^[0-9a-f]{40}$", revision) ||
+      !grepl("^(R|src|inst/cpp|docs/provenance)/[A-Za-z0-9_./-]+$", path) ||
+      ".." %in% strsplit(path, "/", fixed = TRUE)[[1]]) {
+    provenance_abort("PROVENANCE_GIT_EVIDENCE_MISSING")
+  }
+  status = suppressWarnings(system2(provenance_git_executable(),
+    c("-C", shQuote(root), "cat-file", "blob", shQuote(paste0(revision, ":", path))),
+    stdout = destination, stderr = FALSE))
+  if (status != 0L) provenance_abort("PROVENANCE_GIT_EVIDENCE_MISSING", path)
+}
+
+# Inspect definitions at each revision. A path or a line trace alone can
+# predate a method, a renamed native export or an extracted helper.
+provenance_first_keys = function(root, rows, revisions) {
+  result = rep("", nrow(rows))
+  if (!length(result)) return(result)
+  fail = function() provenance_abort("PROVENANCE_GIT_EVIDENCE_MISSING")
+  if (!identical(provenance_git_lines(root, c("rev-parse", "--is-shallow-repository")),
+                 "false")) fail()
+  log = provenance_git_lines(root, c(
+    "log", "--reverse", "--topo-order", "--full-history", "-m", "--no-renames",
+    "--format=@%H", "--name-only", "--diff-filter=AMT", revisions,
+    "--", "R", "src", "inst/cpp"
+  ))
+  # Walk the whole range once and parse a file only until all its keys resolve.
+  pending = split(seq_len(nrow(rows)), rows$path)
+  tmp = tempfile()
+  on.exit(unlink(tmp))
+  revision = ""
+  for (path in log) {
+    if (startsWith(path, "@")) {
+      revision = substring(path, 2L)
+      next
+    }
+    if (!nzchar(path)) next
+    ids = pending[[path]]
+    if (!length(ids)) next
+    provenance_blob(root, revision, path, tmp)
+    symbols = if (path %in% c("R/RcppExports.R", "src/RcppExports.cpp")) {
+      "@generated"
+    } else provenance_file_rows(tmp, path)$symbol
+    hit = rows$symbol[ids] %in% symbols
+    result[ids[hit]] = revision
+    pending[[path]] = ids[!hit]
+  }
+  if (any(!nzchar(result))) fail()
+  result
+}
+
+provenance_first_commits = function(root, ledger, prior, base) {
+  added = !provenance_key_frame(ledger) %in% provenance_key_frame(prior)
+  result = character(nrow(ledger))
+  result[added] = provenance_first_keys(root, ledger[added, , drop = FALSE],
+                                        paste0(base, "..HEAD"))
+  result[!added] = provenance_first_keys(root, ledger[!added, , drop = FALSE], base)
+  result
+}
+
+provenance_validate_first_commits = function(root, ledger) {
+  if (file.exists(file.path(root, "docs/provenance/REVIEW-BASE.dcf"))) {
+    base = provenance_review_base(root)
+    tmp = tempfile()
+    on.exit(unlink(tmp))
+    provenance_blob(root, base, "docs/provenance/PROVENANCE.csv", tmp)
+    prior = provenance_read_csv(tmp, provenance_columns)
+    # The frozen input itself used line traces. Never silently carry those
+    # traces forward into a revised ledger as first appearances.
+    if (identical(ledger, prior)) return(invisible(TRUE))
+    first = provenance_first_commits(root, ledger, prior, base)
+  } else {
+    first = provenance_first_keys(root, ledger, "HEAD")
+  }
+  wrong = which(ledger$first_local_commit != first)
+  if (length(wrong)) {
+    i = wrong[1L]
+    provenance_abort("PROVENANCE_FIRST_COMMIT_MISMATCH",
+                     paste(provenance_key_frame(ledger)[i], "expected", first[i]))
+  }
+  invisible(TRUE)
+}
+
+provenance_validate_origins = function(root, ledger) {
+  commits = ledger$first_local_commit
+  ancestors = provenance_git_lines(root, c("rev-list", "HEAD"))
+  if (any(!commits %in% ancestors)) provenance_abort("PROVENANCE_GIT_EVIDENCE_MISSING")
+  for (commit in unique(commits)) {
+    files = provenance_git_lines(root, c("ls-tree", "-r", "--name-only", commit,
+                                         "--", "R", "src", "inst/cpp"))
+    if (!all(ledger$path[commits == commit] %in% files)) {
+      provenance_abort("PROVENANCE_GIT_EVIDENCE_MISSING", commit)
+    }
+  }
+
+  # Third-party terms are recorded separately. Only inherited entries
+  # are covered by the repository and revision in the upstream decision.
+  inherited = ledger[startsWith(ledger$classification, "inherited-"), , drop = FALSE]
+  if (!nrow(inherited)) return(provenance_validate_first_commits(root, ledger))
+  rights = readLines(file.path(root, "docs/provenance/RIGHTS.md"), warn = FALSE)
+  field = function(name) {
+    hit = rights[startsWith(rights, paste0(name, ": "))]
+    if (length(hit) != 1L) provenance_abort("PROVENANCE_ORIGIN_MISMATCH")
+    substring(hit, nchar(name) + 3L)
+  }
+  upstream = field("Upstream-Commit")
+  if (!upstream %in% ancestors || any(inherited$upstream_commit != upstream) ||
+      any(inherited$upstream_repository != field("Upstream-Repository")) ||
+      any(inherited$upstream_path != inherited$path)) {
+    provenance_abort("PROVENANCE_ORIGIN_MISMATCH")
+  }
+  tmp = tempfile()
+  on.exit(unlink(tmp))
+  for (path in unique(inherited$path)) {
+    provenance_blob(root, upstream, path, tmp)
+    original = provenance_file_rows(tmp, path)
+    for (i in which(inherited$path == path)) {
+      row = inherited[i, ]
+      symbol = row$symbol
+      if (path == "R/tabloToStatements.R" && symbol == "fileToStatements" &&
+          row$classification == "inherited-modified") {
+        if (!all(c("cleanLine", "fileToLines") %in% original$symbol)) {
+          provenance_abort("PROVENANCE_ORIGIN_MISMATCH", symbol)
+        }
+        next
+      }
+      match = which(original$symbol == symbol)
+      if (length(match) != 1L) provenance_abort("PROVENANCE_ORIGIN_MISMATCH", symbol)
+      if (row$classification != "inherited-identical") next
+      expected = original$expression_hash[match]
+      if (path == "R/main.R" && symbol == "@file") {
+        # The approved package rename in this commented example is the
+        # only exception to exact identity. Compare the entire file.
+        old = readLines(tmp, warn = FALSE)
+        renamed = sub(paste0("#' tablo", "ToR = function("), "#' GEModelR = function(",
+                      old, fixed = TRUE)
+        expected = c(expected, provenance_hash_text(paste(renamed, collapse = "\n")))
+      }
+      if (!row$expression_hash %in% expected) {
+        provenance_abort("PROVENANCE_ORIGIN_MISMATCH", symbol)
+      }
+    }
+  }
+  provenance_validate_first_commits(root, ledger)
+}
+
+provenance_history_columns = c(
+  "previous_key_count", "current_key_count", "key", "change", "old_hash",
+  "accepted_hash", "source_lines", "first_local_commit", "classification",
+  "contributors", "copyright_holder", "license_basis", "evidence", "status",
+  "reviewer", "review_date", "disposition"
+)
+
+# The baseline is selected independently of the files submitted for approval.
+# Advance it only after the current transition has itself been reviewed.
+provenance_review_base = function(root) {
+  path = file.path(root, "docs/provenance/REVIEW-BASE.dcf")
+  if (!file.exists(path) || nzchar(Sys.readlink(path))) provenance_abort("PROVENANCE_BASE_INVALID")
+  record = read.dcf(path, all = TRUE)
+  if (nrow(record) != 1L || !identical(names(record), "Revision") ||
+      !is.character(record$Revision) || !grepl("^[0-9a-f]{40}$", record$Revision) ||
+      !record$Revision %in% provenance_git_lines(root, c("rev-list", "HEAD"))) {
+    provenance_abort("PROVENANCE_BASE_INVALID")
+  }
+  record$Revision
+}
+
+provenance_changes = function(prior, ledger) {
+  old = provenance_key_frame(prior)
+  new = provenance_key_frame(ledger)
+  if (anyDuplicated(old) || anyDuplicated(new)) provenance_abort("PROVENANCE_DUPLICATE_KEY")
+  keys = sort(union(old, new), method = "radix")
+  before = match(keys, old)
+  after = match(keys, new)
+  change = rep("same", length(keys))
+  common = which(!is.na(before) & !is.na(after))
+  for (name in provenance_columns) {
+    different = prior[[name]][before[common]] != ledger[[name]][after[common]]
+    change[common[different]] = "metadata-changed"
+  }
+  changed = prior$expression_hash[before[common]] != ledger$expression_hash[after[common]]
+  change[common[changed]] = "expression-hash-changed"
+  change[is.na(before)] = "added"
+  change[is.na(after)] = "removed"
+  data.frame(key = keys, before = before, after = after, change = change,
+             stringsAsFactors = FALSE)
+}
+
+# Keep the historical CSV schema. Each new decision binds all ledger fields
+# on both sides, including the origin, language and generator notes. Encode
+# names and values with UTF-8 byte lengths so delimiters are unambiguous.
+provenance_record_hashes = function(ledger, ids) {
+  result = rep("-", length(ids))
+  present = !is.na(ids)
+  if (!any(present)) return(result)
+  encode = function(x) {
+    if (anyNA(x)) provenance_abort("PROVENANCE_HISTORY_INVALID")
+    x = enc2utf8(as.character(x))
+    paste0(nchar(x, type = "bytes"), ":", x)
+  }
+  records = "GEModelR-provenance-record-v1"
+  for (field in provenance_columns) {
+    records = paste0(records, encode(field), encode(ledger[[field]][ids[present]]))
+  }
+  hash = if (requireNamespace("openssl", quietly = TRUE)) {
+    function(raw) as.character(openssl::sha256(raw))
+  } else if (requireNamespace("digest", quietly = TRUE)) {
+    function(raw) digest::digest(raw, algo = "sha256", serialize = FALSE)
+  } else provenance_abort("PROVENANCE_SHA256_UNAVAILABLE")
+  result[present] = vapply(records, function(x) hash(charToRaw(enc2utf8(x))),
+                           character(1), USE.NAMES = FALSE)
+  result
+}
+
+# This is also the schema of the proposed append-only rows. The caller
+# supplies the decisions, including an explicit reviewer for each removal.
+provenance_history_rows = function(prior, ledger, inventory) {
+  delta = provenance_changes(prior, ledger)
+  delta = delta[delta$change != "same", , drop = FALSE]
+  retired = is.na(delta$after)
+  active = ledger[delta$after, , drop = FALSE]
+  active[retired, ] = prior[delta$before[retired], , drop = FALSE]
+  active$status[retired] = "retired"
+  active$reviewer[retired] = ""
+  active$review_date[retired] = ""
+  live = match(delta$key, provenance_key_frame(inventory))
+  if (anyNA(live[!retired])) provenance_abort("PROVENANCE_HISTORY_INVALID")
+  rows = data.frame(
+    previous_key_count = rep(as.character(nrow(prior)), nrow(delta)),
+    current_key_count = rep(as.character(nrow(ledger)), nrow(delta)),
+    key = delta$key, change = delta$change,
+    old_hash = ifelse(is.na(delta$before), "", prior$expression_hash[delta$before]),
+    accepted_hash = ifelse(retired, "", active$expression_hash),
+    source_lines = ifelse(retired, "", paste(inventory$line_start[live],
+                                              inventory$line_end[live], sep = "-")),
+    active[c("first_local_commit", "classification", "contributors", "copyright_holder",
+             "license_basis", "evidence", "status", "reviewer", "review_date")],
+    disposition = rep("pending", nrow(delta)), stringsAsFactors = FALSE, row.names = NULL
+  )
+  if (nrow(rows)) {
+    rows$evidence = paste0(
+      rows$evidence, "; before-sha256=", provenance_record_hashes(prior, delta$before),
+      "; after-sha256=", provenance_record_hashes(ledger, delta$after)
+    )
+  }
+  rows
+}
+
+provenance_validate_history = function(root, ledger, inventory) {
+  fail = function() provenance_abort("PROVENANCE_HISTORY_INVALID")
+  base = provenance_review_base(root)
+  tmp = tempfile()
+  on.exit(unlink(tmp))
+  provenance_blob(root, base, "docs/provenance/PROVENANCE.csv", tmp)
+  prior = provenance_read_csv(tmp, provenance_columns)
+  history = "docs/provenance/INVENTORY-REVIEW.csv"
+  provenance_blob(root, base, history, tmp)
+  frozen = provenance_read_csv(tmp, provenance_history_columns)
+  path = file.path(root, history)
+  size = file.size(tmp)
+  if (!nrow(frozen) || !file.exists(path) || nzchar(Sys.readlink(path)) ||
+      !identical(readBin(tmp, "raw", size), readBin(path, "raw", size))) fail()
+  full = provenance_read_csv(path, provenance_history_columns)
+  tail = full[-seq_len(nrow(frozen)), , drop = FALSE]
+  wanted = provenance_history_rows(prior, ledger, inventory)
+  if (nrow(wanted) != nrow(tail) || anyDuplicated(tail$key) ||
+      !setequal(tail$key, wanted$key)) fail()
+  if (!nrow(wanted)) return(invisible(TRUE))
+  rows = tail[match(wanted$key, tail$key), , drop = FALSE]
+  if (anyNA(rows) || any(rows$disposition != "accepted") ||
+      any(provenance_missing(rows$reviewer)) || any(!provenance_valid_date(rows$review_date))) fail()
+  removed = rows$change == "removed"
+  for (field in setdiff(names(wanted), "disposition")) {
+    ids = if (field %in% c("reviewer", "review_date")) !removed else rep(TRUE, nrow(rows))
+    if (!identical(rows[[field]][ids], wanted[[field]][ids])) fail()
+  }
+  invisible(TRUE)
 }
 
 provenance_validate_review_fields <- function(ledger) {
@@ -759,27 +1091,22 @@ provenance_validate_review_fields <- function(ledger) {
     ledger$status[known_classification] == unname(status_by_classification[
       ledger$classification[known_classification]
     ])
-  parsed_date <- suppressWarnings(as.Date(
-    ledger$review_date, format = "%Y-%m-%d"
-  ))
-  round_trip_date <- rep("", nrow(ledger))
-  valid_date <- !is.na(parsed_date)
-  round_trip_date[valid_date] <- format(parsed_date[valid_date], "%Y-%m-%d")
   required_review <- c(
     "contributors", "copyright_holder", "license_basis", "evidence",
     "reviewer", "review_date", "status"
   )
   complete_review <- !Reduce(`|`, lapply(required_review, function(column) {
-    is.na(ledger[[column]]) | !nzchar(ledger[[column]])
+    provenance_missing(ledger[[column]])
   }))
-  third_party <- ledger$classification == "third-party"
-  complete_third_party <- !third_party | (
-    nzchar(ledger$upstream_repository) &
-      nzchar(ledger$upstream_commit) &
-      nzchar(ledger$upstream_path)
+  needs_origin <- ledger$classification %in% c(
+    "third-party", "inherited-identical", "inherited-modified"
   )
+  origin <- c("upstream_repository", "upstream_commit", "upstream_path")
+  complete_origin <- Reduce(`&`, lapply(origin, function(column) {
+    !provenance_missing(ledger[[column]])
+  }))
   blocking <- !known_classification | !compatible_status | !complete_review |
-    !valid_date | round_trip_date != ledger$review_date | !complete_third_party
+    !provenance_valid_date(ledger$review_date) | (needs_origin & !complete_origin)
   blocking[is.na(blocking)] <- TRUE
   if (any(blocking)) {
     provenance_abort("PROVENANCE_ROW_BLOCKING", sprintf("rows=%d", sum(blocking)))
@@ -787,7 +1114,15 @@ provenance_validate_review_fields <- function(ledger) {
   TRUE
 }
 
-provenance_validate_ledger <- function(ledger, expected, inventory) {
+# The integrated gate reports inventory and transition failures separately.
+# Direct ledger callers must check both, including metadata-only reclassifications.
+provenance_validate_ledger = function(ledger, expected, inventory, root = ".") {
+  provenance_validate_inventory(ledger, expected, inventory, root)
+  provenance_validate_history(root, ledger, inventory)
+  TRUE
+}
+
+provenance_validate_inventory = function(ledger, expected, inventory, root = ".") {
   if (!identical(names(ledger), provenance_columns)) {
     provenance_abort("PROVENANCE_COLUMNS_MISSING")
   }
@@ -795,48 +1130,27 @@ provenance_validate_ledger <- function(ledger, expected, inventory) {
   provenance_validate_keys(inventory, expected)
   keys <- provenance_key_frame(ledger)
   inventory_id <- match(keys, provenance_key_frame(inventory))
-  if (anyNA(inventory_id) ||
+  if (anyNA(inventory_id) || anyNA(ledger$expression_hash) || anyNA(inventory$expression_hash) ||
       any(ledger$expression_hash != inventory$expression_hash[inventory_id])) {
     provenance_abort("PROVENANCE_KEY_MISMATCH", "expression-hash")
   }
   provenance_validate_review_fields(ledger)
-  allowed <- c(
-    "inherited-identical", "inherited-modified", "new-independent",
-    "generated", "third-party", "unknown"
-  )
-  required <- c(
-    "classification", "first_local_commit", "expression_hash", "contributors",
-    "copyright_holder", "license_basis", "evidence", "reviewer", "review_date",
-    "status"
-  )
-  blocking <- !ledger$classification %in% allowed |
-    ledger$classification == "unknown" |
-    Reduce(`|`, lapply(required, function(column) !nzchar(ledger[[column]]))) |
-    ledger$status %in% c("unreviewed", "hash-changed-review-required", "blocking")
-  inherited <- ledger$classification %in% c("inherited-identical", "inherited-modified")
-  blocking <- blocking | (inherited & (
-    !nzchar(ledger$upstream_repository) |
-      !nzchar(ledger$upstream_commit) |
-      !nzchar(ledger$upstream_path)
-  ))
+  blocking <- !grepl("^[0-9a-f]{40}$", ledger$first_local_commit) |
+    !nzchar(ledger$expression_hash) | ledger$language != inventory$language[inventory_id]
   independent <- ledger$classification == "new-independent"
   blocking <- blocking | (independent & (
     nzchar(ledger$upstream_repository) |
       nzchar(ledger$upstream_commit) |
       nzchar(ledger$upstream_path)
   ))
-  third_party <- ledger[["classification"]] == "third-party"
-  blocking <- blocking | (third_party & (
-    !nzchar(ledger[["upstream_repository"]]) |
-      !nzchar(ledger[["upstream_commit"]]) |
-      !nzchar(ledger[["upstream_path"]])
-  ))
-  generated <- ledger[["classification"]] == "generated"
-  blocking <- blocking | (generated & !grepl("generated-from:", ledger$notes,
-                                             fixed = TRUE))
+  generated <- ledger$classification == "generated"
+  blocking <- blocking | (generated != (ledger$symbol == "@generated")) |
+    (generated & !provenance_generators_match(ledger$notes, inventory$generated_from[inventory_id]))
+  blocking[is.na(blocking)] <- TRUE
   if (any(blocking)) {
     provenance_abort("PROVENANCE_ROW_BLOCKING", sprintf("rows=%d", sum(blocking)))
   }
+  provenance_validate_origins(root, ledger)
   TRUE
 }
 
@@ -870,6 +1184,23 @@ provenance_argument <- function(args, name, default = NULL) {
   default
 }
 
+# Raw hashes also cover fields, callback registrations, macros and constants
+# that have no independent definition in the normalized symbol inventory.
+provenance_check_manifest = function(root) {
+  path = file.path(root, "docs/release/SOURCE-MANIFEST.csv")
+  script = file.path(root, "tools/source_review.R")
+  if (!file.exists(path)) provenance_abort("PROVENANCE_MANIFEST_MISSING")
+  valid = function(file) {
+    isTRUE(utils::file_test("-f", file)) && !nzchar(Sys.readlink(file)) &&
+      identical(normalizePath(file, winslash = "/", mustWork = TRUE), file)
+  }
+  if (!valid(path) || !valid(script)) provenance_abort("PROVENANCE_MANIFEST_INVALID")
+  tool = new.env(parent = baseenv())
+  sys.source(script, envir = tool)
+  tool$sourceReviewCompare(root, provenance_read_csv(path, c("schema", "path", "sha256")))
+  invisible(tool)
+}
+
 provenance_main <- function(args = commandArgs(trailingOnly = TRUE)) {
   if (!"--check" %in% args) {
     provenance_abort("PROVENANCE_MODE_REQUIRED", "use --check")
@@ -885,9 +1216,20 @@ provenance_main <- function(args = commandArgs(trailingOnly = TRUE)) {
   expected <- provenance_read_csv(expected_path, c("path", "symbol"))
   ledger <- provenance_read_csv(ledger_path, provenance_columns)
   inventory <- provenance_collect_sources(root, include_git = TRUE)
-  provenance_validate_ledger(ledger, expected, inventory)
-  message(sprintf("provenance_status=reviewed rows=%d expected_keys=%d",
-                  nrow(ledger), nrow(expected)))
+  provenance_validate_inventory(ledger, expected, inventory, root)
+  message("provenance_symbols=matched rows=", nrow(ledger))
+  tool = provenance_check_manifest(root)
+  message("provenance_manifest=matched")
+  canonical = file.path(root, "docs/provenance", c("EXPECTED-KEYS.csv", "PROVENANCE.csv"))
+  if (!identical(unname(tools::md5sum(c(expected_path, ledger_path))),
+                 unname(tools::md5sum(canonical)))) {
+    provenance_abort("PROVENANCE_MANIFEST_MISMATCH")
+  }
+  provenance_validate_history(root, ledger, inventory)
+  message("provenance_history=matched")
+  status = tool$sourceReviewStatus(root)
+  if (status != "reviewed") provenance_abort(status)
+  message("source_approval=reviewed")
   invisible(list(inventory = inventory, ledger = ledger, expected = expected))
 }
 

@@ -150,7 +150,9 @@ sparse_exact_schur_build = function(
     result$local_rows, length, integer(1)
   )) * min(panel_size, length(result$external_columns)) * 16
   current$dense_full_system_operations = FALSE
-  result$diagnostics = c(result$diagnostics, current)
+  # The underlying builder already reports dense_full_system_operations.
+  # Merge by name so a checkpoint has exactly one value for each field.
+  result$diagnostics[names(current)] = current
   metrics$history[[length(metrics$history) + 1L]] = current
   result
 }

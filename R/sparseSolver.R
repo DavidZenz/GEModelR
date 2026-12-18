@@ -94,10 +94,11 @@
   solve = function(coefficient_matrix, rhs, reduction,
                    requested_backend = "Matrix",
                    implementation = "solve_sparse_system(Matrix)",
-                   capability_evidence, ...) {
+                   capability_evidence, balancing = NULL, ...) {
     started = proc.time()[[3L]]
     solution = solve_sparse_system(
-      coefficient_matrix, rhs, backend = "Matrix", reduction = reduction
+      coefficient_matrix, rhs, backend = "Matrix", reduction = reduction,
+      matrix_order = capability_evidence$lu_order, balancing = balancing
     )
     elapsed_seconds = proc.time()[[3L]] - started
     .sparse_backend_candidate_record(
@@ -188,9 +189,7 @@
         )
       }
       .identity_guard_old_options("tabloToR.sparse.lu_order")
-      lu_order = suppressWarnings(as.integer(getOption(
-        "GEModelR.sparse.lu_order", 3L
-      ))[1L])
+      lu_order = .sparse_integer_control(getOption("GEModelR.sparse.lu_order", 3L))
       if (is.na(lu_order) || lu_order < 0L || lu_order > 3L) {
         stop(sprintf(
           "Requested backend '%s' cannot run: GEModelR.sparse.lu_order must be an integer from 0 to 3. Remediation: set a supported ordering.",
@@ -572,6 +571,9 @@ sparse_make_state = function(data) {
       GEModelR_committed_state_error = list(
         action = "Inspect the model state and retry the failed commit"
       ),
+      GEModelR_numerical_error = list(
+        action = "Check closure rank, equation scaling and the full relative residual"
+      ),
       list(action = "Review the model inputs and solver evidence before retrying")
     )
   }
@@ -736,6 +738,7 @@ sparse_make_state = function(data) {
   if (!is.null(record$structural_cache)) {
     state$.solver_cache = record$structural_cache
   }
+  state$.emission_cache = record$emission_cache
   output_index = record$index
   tryCatch({
     .transaction_phase("post-update", {
@@ -878,8 +881,8 @@ sparse_make_state = function(data) {
   invisible(NULL)
 }
 
-sparse_process_tablo = function(tabloPath) {
-  statements = tabloToStatements(tabloPath)
+sparse_process_tablo = function(tabloPath, statements = NULL) {
+  if (is.null(statements)) statements = tabloToStatements(tabloPath)
   sparse_spec = sparse_compile_spec(statements)
   # Run initialization formulas alongside reads so each sees all prior
   # assignments, including values used to populate subsequent sets.
@@ -1041,36 +1044,59 @@ legacy_apply_labeled_values = function(data, values) {
   data
 }
 
-legacy_resolve_shocks = function(model) {
-  explicit = model$explicitShocks
-  if (!length(explicit)) {
-    pieces = lapply(names(model$variableValues), function(name) {
-      toVector(model$variableValues[[name]], name)
-    })
-    explicit = sparse_normalize_shocks(do.call(c, pieces))
+# Aggregate aliases after resolving their positions. Check the sum before
+# dropping cancellations or testing whether a nonzero shock is exogenous.
+.shock_totals = function(keys, values) {
+  if (length(keys) != length(values)) {
+    stop("Shock labels and values must have the same length", call. = FALSE)
   }
-  inferred = if (length(explicit$labels)) {
-    legacy_resolve_model_labels(model$data, explicit$labels, "Shock")$variable_names
+  first = which(!duplicated(keys))
+  if (length(first) < length(keys)) {
+    group = match(keys, keys[first])
+    values = vapply(split(values, group), sum, numeric(1), USE.NAMES = FALSE)
+  }
+  if (any(!is.finite(values))) {
+    stop("Combined shock values must be finite", call. = FALSE)
+  }
+  keep = values != 0
+  list(first = first[keep], values = as.numeric(values[keep]))
+}
+
+.legacy_shock_input = function(model) {
+  if (length(model$explicitShocks)) return(model$explicitShocks)
+  sparse_shocks_from_variable_values(
+    model, .closure_index(model), infer_legacy = !length(model$.closureSwaps)
+  )
+}
+
+legacy_resolve_shocks = function(model) {
+  explicit = .legacy_shock_input(model)
+  explicit_keys = if (length(explicit$labels)) {
+    .closure_coordinates(explicit$labels, .closure_index(model))$label
   } else character()
-  closure = unique(tolower(c(model$closure, inferred)))
+  totals = .shock_totals(explicit_keys, explicit$values)
+  keys = explicit_keys[totals$first]
   declared = as.character(model$data$variables)
   owners = tolower(sub("\\[.*$", "", declared))
-  labels = as.character(unlist(lapply(closure, function(variable) {
-    declared[owners == variable]
-  }), use.names = FALSE))
+  if (length(model$.closureSwaps)) {
+    labels = declared[owners %in% model$closure]
+    newly_fixed = declared[match(model$.closureSwaps$exo, .legacy_label_key(declared))]
+    labels = c(labels[!.legacy_label_key(labels) %in% model$.closureSwaps$endo],
+               newly_fixed)
+  } else {
+    # Preserve the legacy whole-variable inference path.
+    closure = unique(c(model$closure, sub("\\[.*$", "", keys)))
+    labels = as.character(unlist(lapply(closure, function(variable) {
+      declared[owners == variable]
+    }), use.names = FALSE))
+  }
   shocks = setNames(numeric(length(labels)), labels)
-  explicit_keys = .legacy_label_key(explicit$labels)
-  unique_keys = unique(explicit_keys)
-  explicit_values = vapply(unique_keys, function(value) {
-    sum(explicit$values[explicit_keys == value])
-  }, numeric(1))
-  keep = !is.na(explicit_values) & explicit_values != 0
-  positions = match(unique_keys[keep], .legacy_label_key(labels))
+  positions = match(keys, .legacy_label_key(labels))
   if (anyNA(positions)) {
     stop("Resolved shock labels are absent from legacy closure storage",
          call. = FALSE)
   }
-  shocks[positions] = explicit_values[keep]
+  shocks[positions] = totals$values
   shocks
 }
 
@@ -1092,21 +1118,21 @@ sparse_normalize_shocks = function(shocks) {
   if (any(is.infinite(values) | is.nan(values))) {
     stop("Shock values must be finite numbers or NA", call. = FALSE)
   }
-  keep = !is.na(values) & values != 0 & !is.na(labels) & nzchar(labels)
+  if (length(labels) != length(values)) {
+    stop("Shock labels and values must have the same length", call. = FALSE)
+  }
+  keep = !is.na(values) & values != 0
+  if (any(keep & (is.na(labels) | !nzchar(trimws(labels))))) {
+    stop("Every nonzero shock must have a coordinate label", call. = FALSE)
+  }
   labels = labels[keep]
   values = values[keep]
   if (!length(labels)) {
     return(list(labels = character(), values = numeric()))
   }
-  unique_labels = unique(labels)
-  values = vapply(unique_labels, function(label) {
-    sum(values[labels == label])
-  }, numeric(1))
-  if (any(!is.finite(values))) {
-    stop("Combined shock values must be finite", call. = FALSE)
-  }
-  keep = values != 0
-  list(labels = unique_labels[keep], values = values[keep])
+  totals = .shock_totals(labels, values)
+  labels = labels[totals$first]
+  list(labels = labels, values = setNames(totals$values, labels))
 }
 
 sparse_set_closure_state = function(model, exogenous_variables) {
@@ -1115,9 +1141,11 @@ sparse_set_closure_state = function(model, exogenous_variables) {
     exogenous_variables = names(exogenous_variables)
   }
   exogenous_variables = as.character(exogenous_variables)
-  exogenous_variables = sub("\\[.*$", "", exogenous_variables)
-  exogenous_variables = sub("\\(.*$", "", exogenous_variables)
-  exogenous_variables = tolower(unique(exogenous_variables[nzchar(exogenous_variables)]))
+  if (any(grepl("\\[|\\(", exogenous_variables))) {
+    stop("setClosure() accepts whole variable names only. Use swapClosure() for indexed coordinates.",
+         call. = FALSE)
+  }
+  exogenous_variables = unique(tolower(exogenous_variables[nzchar(exogenous_variables)]))
   compiled_variables = model$sparseSpec$variable_names
   if (is.null(compiled_variables)) {
     compiled_variables = names(model$sparseIndex$variable_by_name)
@@ -1141,16 +1169,10 @@ sparse_set_closure_state = function(model, exogenous_variables) {
     )
   }
 
-  retired_variables = setdiff(model$closure, exogenous_variables)
-  explicit = model$explicitShocks
-  if (length(retired_variables) && length(explicit$labels)) {
-    shock_variables = tolower(sub("\\[.*$", "", trimws(explicit$labels)))
-    keep = !shock_variables %in% retired_variables
-    if (any(!keep)) {
-      sparse_set_shocks_state(model, list(labels = explicit$labels[keep],
-                                         values = explicit$values[keep]))
-    }
-  }
+  .closure_retire_shocks(model, exogenous_variables)
+  model$.closureSwaps = list()
+  model$sparseState$.emission_cache = NULL
+  model$sparseState$.solver_cache = list()
   model$closure = exogenous_variables
   if (has_sparse_index) model$sparseIndex = replacement_index
   invisible(model)
@@ -1163,15 +1185,29 @@ sparse_set_shocks_state = function(model, shocks) {
   invisible(model)
 }
 
+# Validate user controls before integer conversion. Truncation can turn
+# a negative fraction into natural ordering or misreport the selected solver.
+.sparse_integer_control = function(x) {
+  if (!is.numeric(x) || length(x) != 1L || !is.null(dim(x)) ||
+      !is.finite(x) || x < 0 || x > .Machine$integer.max || x != floor(x)) {
+    return(NA_integer_)
+  }
+  as.integer(x)
+}
+
 sparse_set_memory_budget_state = function(model, bytes) {
-  if (is.null(bytes) || !length(bytes) || is.na(bytes)) {
+  # Retain the existing NULL, empty numeric and NA reset conventions.
+  clear = is.null(bytes) || identical(bytes, NA) ||
+    (is.numeric(bytes) && is.null(dim(bytes)) && (!length(bytes) ||
+      (length(bytes) == 1L && is.na(bytes) && !is.nan(bytes))))
+  if (clear) {
     model$memoryBudget = numeric()
   } else {
-    bytes = as.numeric(bytes)[1L]
-    if (!is.finite(bytes) || bytes <= 0) {
+    if (!is.numeric(bytes) || length(bytes) != 1L || !is.null(dim(bytes)) ||
+        !is.finite(bytes) || bytes <= 0) {
       stop("Memory budget must be a positive number of bytes", call. = FALSE)
     }
-    model$memoryBudget = bytes
+    model$memoryBudget = as.numeric(bytes)
   }
   invisible(model)
 }
@@ -1267,13 +1303,15 @@ sparse_global_for_ref = function(ref, state, bindings, index) {
         !is.na(value) && value == as.integer(value) &&
         value >= 1L && value <= length(set$values)) {
       positions[[d]] = as.integer(value)
+    } else if (length(ref$positions) && !is.na(ref$positions[[d]])) {
+      ordinal = ref$positions[[d]]
+      positions[[d]] = if (ordinal >= 1L && ordinal <= length(set$values)) {
+        ordinal
+      } else NA_integer_
     } else {
       positions[[d]] = match(as.character(value), set$values)
       if (is.na(positions[[d]]) && length(ref$positions)) {
-        ordinal = ref$positions[[d]]
-        if (!is.na(ordinal) && ordinal >= 1L && ordinal <= length(set$values)) {
-          positions[[d]] = ordinal
-        }
+        positions[[d]] = match(tolower(as.character(value)), tolower(set$values))
       }
     }
     if (is.na(positions[[d]])) {
@@ -1357,27 +1395,86 @@ sparse_endogenous_labels = function(index) {
         sparse_variable_label(variable, local, index)
     }
   }
+  if (length(index$swaps)) labels[index$swaps$column] = index$swaps$labels
   labels
 }
 
-sparse_shocks_from_variable_values = function(model, index) {
+# Direct input can be a short positional vector or an array with labelled
+# axes in a different order. Translate just the nonzero positions, without
+# materializing a full second array for a large bilateral variable.
+.direct_shock_positions = function(value, variable, index, nonzero) {
+  fail = function() stop("Incompatible variableValues indices for ",
+                         variable$name, call. = FALSE)
+  shape = dim(value)
+  labels = dimnames(value)
+  if (is.null(shape)) {
+    if (length(value) > variable$n) fail()
+    if (is.null(names(value)) || !length(variable$sets)) return(nonzero)
+    shape = length(value)
+    labels = list(names(value))
+  }
+  if (length(shape) != length(variable$sets) || any(shape > variable$lengths)) fail()
+  source = tolower(names(labels))
+  shared = .tablo_shared_axis_names(source, variable$sets)
+  if (any(match(shared, source) != match(shared, variable$sets))) fail()
+
+  coords = arrayInd(nonzero, shape)
+  position = 1L
+  stride = 1L
+  for (axis in seq_along(shape)) {
+    members = labels[[axis]]
+    local = coords[, axis]
+    if (!is.null(members)) {
+      expected = index$sets[[variable$sets[axis]]]$values
+      mapping = match(tolower(members), tolower(expected))
+      if (anyNA(mapping) || anyDuplicated(mapping)) fail()
+      local = mapping[local]
+    }
+    position = position + (local - 1L) * stride
+    stride = stride * variable$lengths[axis]
+  }
+  position
+}
+
+sparse_shocks_from_variable_values = function(model, index, infer_legacy = FALSE) {
   values_list = model$variableValues
   if (is.null(values_list) || !length(values_list)) {
     return(sparse_normalize_shocks(NULL))
   }
+  names(values_list) = tolower(names(values_list))
+  if (anyDuplicated(names(values_list)) ||
+      any(!names(values_list) %in% names(index$variable_by_name))) {
+    stop("Unknown or duplicated variableValues variable", call. = FALSE)
+  }
   labels = character()
   values = numeric()
   for (variable in index$variables) {
-    if (!isTRUE(variable$exogenous)) next
+    if (!infer_legacy && !isTRUE(variable$exogenous) && !length(index$swaps)) next
     array = values_list[[variable$name]]
     if (is.null(array)) next
+    # Untouched legacy variables are allocated as logical NA arrays.
+    if (is.logical(array) && all(is.na(array))) next
+    if (!is.numeric(array)) {
+      stop("Expected numeric variableValues for ", variable$name, call. = FALSE)
+    }
     flat = as.numeric(array)
-    positions = which(!is.na(flat) & flat != 0)
-    if (!length(positions)) next
+    if (any(is.nan(flat) | is.infinite(flat))) {
+      stop("Shock values must be finite numbers or NA", call. = FALSE)
+    }
+    nonzero = which(!is.na(flat) & flat != 0)
+    if (!length(nonzero)) next
+    positions = .direct_shock_positions(array, variable, index, nonzero)
+    if (length(index$swaps)) {
+      fixed = .closure_is_exogenous(variable, variable$global_start + positions - 1L)
+      if (any(!fixed)) {
+        label = sparse_variable_label(variable, positions[which(!fixed)[1L]], index)
+        stop("Shock ", label, " is not in the configured closure", call. = FALSE)
+      }
+    }
     labels = c(labels, vapply(positions, function(local) {
       sparse_variable_label(variable, local, index)
     }, character(1)))
-    values = c(values, flat[positions])
+    values = c(values, flat[nonzero])
   }
   sparse_normalize_shocks(setNames(values, labels))
 }
@@ -1387,32 +1484,38 @@ sparse_resolve_shocks = function(model, state, index) {
   if (!length(explicit)) {
     explicit = sparse_shocks_from_variable_values(model, index)
   }
-  positions = integer(length(explicit$labels))
-  ordinary = logical(length(explicit$labels))
-  for (i in seq_along(explicit$labels)) {
-    ref = sparse_parse_label(explicit$labels[[i]], include_positions = TRUE)
-    id = index$variable_by_name[[ref$name]]
-    if (is.null(id)) {
-      stop(sprintf("Shock references unknown variable %s", ref$name),
-           call. = FALSE)
+  batch = .closure_quoted_batch(explicit$labels, index)
+  if (!is.null(batch)) {
+    positions = batch$position
+    variable = index$variables[[batch$id[[1L]]]]
+    exogenous = .closure_is_exogenous(variable, positions)
+    ordinary = batch$change
+  } else {
+    positions = integer(length(explicit$labels))
+    ordinary = exogenous = logical(length(positions))
+    for (i in seq_along(explicit$labels)) {
+      ref = sparse_parse_label(explicit$labels[[i]], include_positions = TRUE)
+      id = index$variable_by_name[[ref$name]]
+      if (is.null(id)) {
+        stop(sprintf("Shock references unknown variable %s", ref$name),
+             call. = FALSE)
+      }
+      variable = index$variables[[id]]
+      positions[[i]] = sparse_global_for_ref(ref, state, list(), index)
+      exogenous[[i]] = .closure_is_exogenous(variable, positions[[i]])
+      ordinary[[i]] = isTRUE(variable$change)
     }
-    variable = index$variables[[id]]
-    if (!isTRUE(variable$exogenous)) {
-      stop(sprintf("Shock variable %s is not in the configured closure",
-                   ref$name), call. = FALSE)
-    }
-    positions[[i]] = sparse_global_for_ref(ref, state, list(), index)
-    ordinary[[i]] = isTRUE(variable$change)
   }
-  unique_positions = unique(positions)
-  values = vapply(unique_positions, function(position) {
-    sum(explicit$values[positions == position])
-  }, numeric(1))
-  keep = !is.na(values) & values != 0
-  first = match(unique_positions, positions)[keep]
+  totals = .shock_totals(positions, explicit$values)
+  first = totals$first
+  if (any(!exogenous[first])) {
+    invalid = first[!exogenous[first]][1L]
+    stop(sprintf("Shock %s is not in the configured closure",
+                 explicit$labels[invalid]), call. = FALSE)
+  }
   list(
-    positions = as.integer(unique_positions[keep]),
-    values = values[keep],
+    positions = positions[first],
+    values = totals$values,
     labels = explicit$labels[first],
     ordinary = ordinary[first]
   )
@@ -1450,34 +1553,45 @@ sparse_triplet_capacity = function(index) {
   as.numeric(total)
 }
 
-sparse_aggregate_triplets = function(i, j, x) {
+sparse_aggregate_triplets = function(i, j, x, cache = NULL) {
   if (!length(i)) return(list(i = integer(), j = integer(), x = numeric()))
-  order_value = order(i, j)
-  sorted_i = i[order_value]
-  sorted_j = j[order_value]
-  sorted_x = x[order_value]
-  if (anyNA(sorted_i) || anyNA(sorted_j) || anyNA(sorted_x)) {
+  if (anyNA(i) || anyNA(j) || anyNA(x)) {
     stop("Sparse triplet emission produced missing indices or values", call. = FALSE)
   }
-  if (any(!is.finite(sorted_x))) {
+  if (any(!is.finite(x))) {
     stop("Sparse triplet emission produced non-finite coefficients", call. = FALSE)
   }
-  starts = c(TRUE, sorted_i[-1L] != sorted_i[-length(sorted_i)] |
-                   sorted_j[-1L] != sorted_j[-length(sorted_j)])
-  starts = which(starts)
-  ends = c(starts[-1L] - 1L, length(sorted_i))
-  groups = cumsum(c(TRUE, sorted_i[-1L] != sorted_i[-length(sorted_i)] |
-                            sorted_j[-1L] != sorted_j[-length(sorted_j)]))
-  aggregated = as.numeric(rowsum(sorted_x, groups, reorder = FALSE))
+  # Guard changes can add or remove positions. Compare both raw vectors
+  # before reusing the ordering and duplicate-to-output mapping.
+  if (!is.null(cache) && identical(i, cache$i) && identical(j, cache$j)) {
+    order_value = cache$order
+    groups = cache$groups
+    first = cache$first
+    cache$hit = TRUE
+  } else {
+    order_value = order(i, j)
+    sorted_i = i[order_value]
+    sorted_j = j[order_value]
+    starts = c(TRUE, sorted_i[-1L] != sorted_i[-length(i)] |
+                     sorted_j[-1L] != sorted_j[-length(j)])
+    groups = cumsum(starts)
+    first = order_value[starts]
+    if (!is.null(cache)) {
+      cache$i = i
+      cache$j = j
+      cache$order = order_value
+      cache$groups = groups
+      cache$first = first
+      cache$hit = FALSE
+    }
+  }
+  aggregated = as.numeric(rowsum(x[order_value], groups, reorder = FALSE))
   if (any(!is.finite(aggregated))) {
     stop("Sparse triplet aggregation produced non-finite coefficients", call. = FALSE)
   }
-  keep = aggregated != 0
-  list(
-    i = as.integer(sorted_i[starts][keep]),
-    j = as.integer(sorted_j[starts][keep]),
-    x = aggregated[keep]
-  )
+  keep = first[aggregated != 0]
+  list(i = as.integer(i[keep]), j = as.integer(j[keep]),
+       x = aggregated[aggregated != 0])
 }
 
 sparse_emit_system_scalar = function(state, index, shocks) {
@@ -1542,14 +1656,14 @@ sparse_emit_system_scalar = function(state, index, shocks) {
               )
               variable_id = index$variable_by_name[[term$ref$name]]
               variable = index$variables[[variable_id]]
-              if (isTRUE(variable$exogenous)) {
+              column = if (length(variable$exceptions)) {
+                .closure_columns(variable, ref_position)
+              } else variable$endo_start + (ref_position - variable$global_start)
+              if (is.na(column)) {
                 rhs[[row]] <<- rhs[[row]] -
                   value * sparse_shock_lookup(shock_map, ref_position)
               } else {
-                append_term(
-                  row, variable$endo_start +
-                    ref_position - variable$global_start, value
-                )
+                append_term(row, column, value)
               }
             }
           )
@@ -1561,7 +1675,7 @@ sparse_emit_system_scalar = function(state, index, shocks) {
     stop(sprintf("Sparse row layout generated %s rows, expected %s",
                  row, index$equation_count), call. = FALSE)
   }
-  if (raw_count) {
+  if (raw_count < capacity) {
     raw_i = raw_i[seq_len(raw_count)]
     raw_j = raw_j[seq_len(raw_count)]
     raw_x = raw_x[seq_len(raw_count)]
@@ -1804,7 +1918,7 @@ sparse_eval_expr_vectorized = function(expr, state, bindings, index, n = NULL) {
       stride = stride * dims[[d]]
     }
     value = as.numeric(data)[linear]
-    return(sparse_implicit_exogenous_zero(value, ref$name, index))
+    return(sparse_implicit_exogenous_zero(value, ref$name, index, linear))
   }
   if (op == "(" && length(expr) >= 2L) {
     return(sparse_eval_expr_vectorized(
@@ -1990,6 +2104,13 @@ sparse_vectorized_ref_positions = function(ref, bindings, state, index, n) {
   as.numeric(variable$global_start) + linear - 1
 }
 
+# Structural plans are deliberately bounded. Coefficients, guards, shocks
+# and numeric factors are never cached.
+.sparse_cache_enabled = function(capacity) {
+  isTRUE(getOption("GEModelR.sparse.cache_positions", FALSE)) &&
+    capacity > 0 && capacity <= 1e6
+}
+
 sparse_emit_system_vectorized = function(state, index, shocks) {
   if (!isTRUE(index$row_layout_ready)) {
     index = sparse_build_row_layout(NULL, index, state)
@@ -2007,6 +2128,26 @@ sparse_emit_system_vectorized = function(state, index, shocks) {
   if (!supported) return(sparse_emit_system_scalar(state, index, shocks))
 
   capacity = sparse_triplet_capacity(index)
+  caching = is.environment(state) && .sparse_cache_enabled(capacity)
+  aggregation = NULL
+  if (caching) {
+    key = list(index$sets, index$variables, index$equations,
+               index$column_order, index$swaps)
+    old = state$.emission_cache
+    warm = identical(old$key, key)
+    # Copy the aggregation metadata into a solve-local environment.
+    # No mutable object is shared with the last committed solution.
+    aggregation = new.env(parent = emptyenv())
+    if (warm) {
+      plan = old$terms
+      list2env(old$aggregation, envir = aggregation)
+    } else {
+      plan = vector("list", sum(vapply(index$equations, function(eq) {
+        length(eq$terms)
+      }, integer(1))))
+    }
+    cursor = 0L
+  }
   raw_i = if (capacity) integer(capacity) else integer()
   raw_j = if (capacity) integer(capacity) else integer()
   raw_x = if (capacity) numeric(capacity) else numeric()
@@ -2042,24 +2183,45 @@ sparse_emit_system_vectorized = function(state, index, shocks) {
 
   for (equation in index$equations) {
     for (term in equation$terms) {
-      all_domains = c(
-        equation$domains,
-        lapply(term$sums, function(sum_spec) {
-          list(index = sum_spec$index, set = sum_spec$set,
-               predicate = NULL)
-        })
-      )
-      vectorized = sparse_vectorized_bindings(all_domains, index)
-      bindings = vectorized$bindings
-      n = vectorized$n
-      rows = if (length(term$sums)) {
-        sum_multiplier = prod(vapply(term$sums, function(sum_spec) {
-          length(index$sets[[sum_spec$set]]$values)
-        }, numeric(1)))
-        rep(seq.int(equation$row_start, equation$row_end),
-            each = sum_multiplier)
+      if (caching) cursor = cursor + 1L
+      if (caching && warm) {
+        layout = plan[[cursor]]
+        bindings = layout$bindings
+        n = layout$n
+        rows = layout$rows
+        ref_position = layout$position
       } else {
-        seq.int(equation$row_start, equation$row_end)
+        all_domains = c(
+          equation$domains,
+          lapply(term$sums, function(sum_spec) {
+            list(index = sum_spec$index, set = sum_spec$set,
+                 predicate = NULL)
+          })
+        )
+        vectorized = sparse_vectorized_bindings(all_domains, index)
+        bindings = vectorized$bindings
+        n = vectorized$n
+        rows = if (length(term$sums)) {
+          sum_multiplier = prod(vapply(term$sums, function(sum_spec) {
+            length(index$sets[[sum_spec$set]]$values)
+          }, numeric(1)))
+          rep(seq.int(equation$row_start, equation$row_end),
+              each = sum_multiplier)
+        } else {
+          seq.int(equation$row_start, equation$row_end)
+        }
+        ref_position = NULL
+        if (caching) {
+          fixed = all(vapply(term$ref$indices, function(item) {
+            !is.language(item) ||
+              (is.name(item) && !is.null(bindings[[as.character(item)]]))
+          }, logical(1)))
+          if (fixed) ref_position = sparse_vectorized_ref_positions(
+            term$ref, bindings, state, index, n
+          )
+          plan[[cursor]] = list(bindings = bindings, rows = rows,
+                                n = n, position = ref_position)
+        }
       }
       guard_ok = rep(TRUE, n)
       for (guard in term$guards) {
@@ -2087,7 +2249,7 @@ sparse_emit_system_vectorized = function(state, index, shocks) {
         ), call. = FALSE)
       }
       value[!guard_ok] = 0
-      ref_position = sparse_vectorized_ref_positions(
+      if (is.null(ref_position)) ref_position = sparse_vectorized_ref_positions(
         term$ref, bindings, state, index, n
       )
       if (anyNA(rows) || any(guard_ok & is.na(ref_position))) {
@@ -2099,7 +2261,13 @@ sparse_emit_system_vectorized = function(state, index, shocks) {
         ), call. = FALSE)
       }
       variable = index$variables[[index$variable_by_name[[term$ref$name]]]]
-      if (isTRUE(variable$exogenous)) {
+      if (length(variable$exceptions)) {
+        columns = .closure_columns(variable, ref_position)
+        free = guard_ok & !is.na(columns)
+        append_term(rows[free], columns[free], value[free])
+        guard_ok = guard_ok & is.na(columns)
+      }
+      if (isTRUE(variable$exogenous) || length(variable$exceptions)) {
         hit = match(ref_position, shock_positions, nomatch = 0L)
         active = guard_ok & !is.na(hit) & hit > 0L
         if (any(active)) {
@@ -2120,12 +2288,20 @@ sparse_emit_system_vectorized = function(state, index, shocks) {
       }
     }
   }
-  if (raw_count) {
+  if (raw_count < capacity) {
     raw_i = raw_i[seq_len(raw_count)]
     raw_j = raw_j[seq_len(raw_count)]
     raw_x = raw_x[seq_len(raw_count)]
   }
-  triplets = sparse_aggregate_triplets(raw_i, raw_j, raw_x)
+  triplets = sparse_aggregate_triplets(raw_i, raw_j, raw_x, aggregation)
+  if (caching) {
+    state$.emission_cache = list(key = key, terms = plan,
+                                 aggregation = as.list(aggregation))
+    state$.emission_stats = list(
+      layout_hit = warm, aggregation_hit = raw_count > 0 && isTRUE(aggregation$hit),
+      terms = cursor, raw_triplets = raw_count
+    )
+  }
   if (any(!is.finite(rhs))) {
     stop("Sparse emission produced a non-finite right-hand side", call. = FALSE)
   }
@@ -2252,8 +2428,43 @@ sparse_as_sparsem_csr = function(A) {
     dimension = dim(rows)
   )
 }
+# Ordering was measured with singleton reduction on medium GTAP v7
+# systems. Explicit controls and other layouts retain their own defaults.
+.sparse_order_decision = function(index, nnz, reduction) {
+  decision = function(order, reason) list(lu_order = order, lu_order_reason = reason)
+  override = getOption("GEModelR.sparse.lu_order")
+  if (!is.null(override)) return(decision(.sparse_integer_control(override), "explicit"))
+  if (!isTRUE(getOption("GEModelR.sparse.auto_order", TRUE))) {
+    return(decision(3L, "automatic ordering disabled"))
+  }
+  if (reduction == "off") return(decision(3L, "reduction disabled"))
+  if (length(index$swaps)) return(decision(3L, "indexed closure"))
+  n = index$endogenous_count
+  regions = length(index$sets$reg$values)
+  goods = length(index$sets$comm$values)
+  if (n < 40000 || n > 46000 || !regions %in% 16:23 || !goods %in% 4:6 ||
+      !all(c("qxs", "pfob", "pmds", "pca", "qtmfsd", "walraslack") %in%
+           names(index$variable_by_name)) ||
+      !setequal(index$closure_names, .gtap_standard_variables())) {
+    return(decision(3L, "outside measured GTAP systems"))
+  }
+  density = nnz / n
+  if (density >= 3.8 && density <= 4) return(decision(2L, "GTAP 3.8-4.0"))
+  measured = (goods == 6L && regions %in% 16:17) ||
+    (goods == 5L && regions == 19L) || (goods == 4L && regions %in% 22:23)
+  if (measured && density >= 4.30 && density <= 4.45) {
+    return(decision(2L, "GTAP 4.30-4.45"))
+  }
+  decision(3L, "unmeasured layout or density")
+}
+
+.sparse_matrix_order = function(index, nnz, reduction) {
+  .sparse_order_decision(index, nnz, reduction)$lu_order
+}
+
 solve_sparse_system = function(A, rhs, backend = "Matrix",
-                               reduction = c("auto", "off", "on")) {
+                               reduction = c("auto", "off", "on"),
+                               matrix_order = NULL, balancing = NULL) {
   backend = match.arg(backend, c("Matrix", "SuiteSparse", "SparseM"))
   if (backend == "SuiteSparse") sparse_suite_sparse_unavailable()
   reduction = match.arg(reduction)
@@ -2272,8 +2483,10 @@ solve_sparse_system = function(A, rhs, backend = "Matrix",
     .identity_guard_old_options("tabloToR.sparse.lu_order")
   }
   if (backend == "Matrix") {
-    lu_order = getOption("GEModelR.sparse.lu_order", 3L)
-    lu_order = suppressWarnings(as.integer(lu_order)[1L])
+    lu_order = if (is.null(matrix_order)) {
+      getOption("GEModelR.sparse.lu_order", 3L)
+    } else matrix_order
+    lu_order = .sparse_integer_control(lu_order)
     if (is.na(lu_order) || lu_order < 0L || lu_order > 3L) {
       stop("GEModelR.sparse.lu_order must be an integer from 0 to 3",
            call. = FALSE)
@@ -2301,7 +2514,7 @@ solve_sparse_system = function(A, rhs, backend = "Matrix",
         ), call. = FALSE)
       }
     )
-    reduced_solution = as.numeric(Matrix::solve(factor, reduced$rhs))
+    reduced_solution = .pivot_checked_solution(reduced$A, reduced$rhs, factor, lu_order, balancing)
   } else if (backend == "SuiteSparse") {
     reduced_solution = sparse_suite_sparse_solver(
       reduced$A, reduced$rhs
@@ -2612,47 +2825,53 @@ sparse_apply_solution = function(state, index, solution) {
       data[[variable$name]] = array
     }
   }
+  if (length(index$swaps)) {
+    for (variable in index$variables) {
+      if (!length(variable$exceptions)) next
+      local = variable$exceptions - variable$global_start + 1L
+      data[[variable$name]][local] = if (variable$exogenous) {
+        solution[variable$replacement]
+      } else 0
+    }
+  }
   if (is.environment(state)) state$data = data
   invisible(NULL)
 }
 
-sparse_set_global_value = function(state, index, global_position, value) {
-  for (variable in index$variables) {
-    if (global_position < variable$global_start ||
-        global_position > variable$global_end) next
-    local = global_position - variable$global_start + 1L
-    data = sparse_state_data(state)
-    array = data[[variable$name]]
-    if (!is.null(array)) {
-      array[[local]] = value
-      data[[variable$name]] = array
-      if (is.environment(state)) state$data = data
-    }
-    return(invisible(NULL))
-  }
-  stop(sprintf("Unknown global variable position %s", global_position),
-       call. = FALSE)
-}
-
 sparse_apply_shocks = function(state, index, shocks) {
-  if (length(shocks$positions)) {
-    for (i in seq_along(shocks$positions)) {
-      sparse_set_global_value(
-        state, index, shocks$positions[[i]], shocks$values[[i]]
-      )
-    }
+  positions = shocks$positions
+  if (!length(positions)) return(invisible(NULL))
+  # A tariff scenario may change thousands of cells in one large array.
+  # Resolve owners once and copy each affected array at most once.
+  variables = index$variables
+  starts = vapply(variables, function(v) v$global_start, numeric(1))
+  ids = findInterval(positions, starts)
+  if (anyNA(ids) || any(ids == 0L) ||
+      any(positions > variables[[length(variables)]]$global_end)) {
+    stop("Unknown global variable position in shocks", call. = FALSE)
   }
+  data = sparse_state_data(state)
+  for (group in split(seq_along(ids), ids)) {
+    variable = variables[[ids[group[1L]]]]
+    values = data[[variable$name]]
+    if (is.null(values)) next
+    local = positions[group] - variable$global_start + 1L
+    values[local] = shocks$values[group]
+    data[[variable$name]] = values
+  }
+  if (is.environment(state)) state$data = data
   invisible(NULL)
 }
 
 sparse_clear_omitted_shocks = function(state, index, shocks) {
   data = sparse_state_data(state)
   for (variable in index$variables) {
-    if (!isTRUE(variable$exogenous)) next
+    if (!isTRUE(variable$exogenous) && !length(variable$exceptions)) next
     values = data[[variable$name]]
     previous = which(values != 0)
     positions = variable$global_start + previous - 1L
-    omitted = previous[!positions %in% shocks$positions]
+    omitted = previous[.closure_is_exogenous(variable, positions) &
+                       !positions %in% shocks$positions]
     if (length(omitted)) {
       values[omitted] = 0
       data[[variable$name]] = values
@@ -2858,6 +3077,7 @@ sparse_change_mask = function(index) {
     if (isTRUE(variable$exogenous) || !isTRUE(variable$change)) next
     mask[seq.int(variable$endo_start, length.out = variable$n)] = TRUE
   }
+  if (length(index$swaps)) mask[index$swaps$column] = index$swaps$change
   mask
 }
 
@@ -3218,7 +3438,8 @@ sparse_project_outputs = function(state, index, variables = NULL,
 
 sparse_gc_bytes = function() {
   info = gc()
-  as.numeric(sum(info[, "used"])) * 8
+  # R reports used MiB with the platform's distinct node/vector cell sizes.
+  as.numeric(sum(info[, 2L])) * 1024^2
 }
 
 sparse_select_simulation_index = function(index, spec, state,
@@ -3245,16 +3466,41 @@ sparse_estimate_memory = function(model, index, engine = "sparse",
   factor_bytes = triplet_bytes * 2
   rhs_bytes = equation_positions * 8
   metadata_bytes = as.numeric(object.size(index))
+  if (.sparse_cache_enabled(triplets)) {
+    # Old and replacement layouts may coexist during a transaction.
+    metadata_bytes = metadata_bytes + 2 * (metadata_bytes + 64 * triplets)
+  }
+  if (!is.null(structured_partition)) {
+    # The top-level row and column vectors alias the first stage.
+    layout = structured_partition
+    if (length(layout$stages)) layout$row_group = layout$column_group = NULL
+    metadata_bytes = metadata_bytes + as.numeric(object.size(layout))
+  }
   schur = sparse_schur_memory(structured_partition, backend)
   # Keep the assembled matrix, scaled copy and extracted sparse blocks live
   # alongside the factors. Prepared-factor construction can briefly hold both
   # the Matrix factor and its owned native snapshot.
   structured = !is.null(structured_partition)
   if (structured) factor_bytes = factor_bytes * 2
+  # A suspect LU may keep the first factor live while constructing the
+  # balanced matrix, log pattern, scaling vectors and replacement factor.
+  retry = if (backend == "Matrix") {
+    factor_bytes + 3 * matrix_bytes + 16 * rhs_bytes
+  } else 0
   sparse_copies = if (structured) 3 * matrix_bytes else matrix_bytes
   peak = input_bytes + variable_bytes + triplet_bytes + sparse_copies +
-    factor_bytes + rhs_bytes + metadata_bytes + sum(unlist(schur))
+    factor_bytes + retry + rhs_bytes + metadata_bytes + sum(unlist(schur))
   list(
+    stage = "preflight",
+    backend = backend,
+    ordering = if (backend == "Matrix") {
+      order = getOption("GEModelR.sparse.lu_order")
+      if (!is.null(order)) paste("explicit", order) else if (
+        isTRUE(getOption("GEModelR.sparse.auto_order", TRUE))
+      ) "automatic after assembly" else "default 3"
+    } else NA_character_,
+    factor_fill_uncertain = TRUE,
+    estimated_retry_bytes = retry,
     engine = engine,
     har_input_bytes = input_bytes,
     model_variable_bytes = variable_bytes,
@@ -3277,15 +3523,15 @@ sparse_estimate_memory = function(model, index, engine = "sparse",
 
 sparse_check_budget = function(estimate, budget) {
   if (is.null(budget) || !length(budget) || is.na(budget)) return(invisible(NULL))
-  if (estimate$estimated_peak_bytes > budget) {
+  if (!is.finite(estimate$estimated_peak_bytes) || estimate$estimated_peak_bytes > budget) {
+    stage = if (is.null(estimate$stage)) "preflight" else estimate$stage
     stop(sprintf(
       paste(
-        "Sparse preflight estimates %.2f GB peak allocation,",
-        "above the configured %.2f GB budget.",
-        "Increase setMemoryBudget(), reduce retained outputs,",
-        "or use a smaller closure/data slice."
+        "Sparse %s estimates %.3g GiB peak allocation,",
+        "above the configured %.3g GiB budget.",
+        "Use a smaller model or raise setMemoryBudget() if memory permits."
       ),
-      estimate$estimated_peak_bytes / 1024^3, budget / 1024^3
+      stage, estimate$estimated_peak_bytes / 1024^3, budget / 1024^3
     ), call. = FALSE)
   }
   invisible(NULL)
@@ -3319,6 +3565,10 @@ sparse_check_budget = function(estimate, budget) {
   emitted = sparse_emit_system(state, index, shocks)
   index = emitted$index
   coefficient_matrix = emitted$A
+  if (identical(backend, "Matrix")) {
+    choice = .sparse_order_decision(index, emitted$nnz, reduction)
+    backend_preflight$capability_evidence[names(choice)] = choice
+  }
   if (isTRUE(measure)) {
     matrix_end = proc.time()[[3L]]
     matrix_bytes = sparse_gc_bytes()
@@ -3326,6 +3576,15 @@ sparse_check_budget = function(estimate, budget) {
   }
   .transaction_fault("factorization")
   solver_diagnostics = NULL
+  balancing = NULL
+  accepted_linear = FALSE
+  if (isTRUE(measure) && identical(backend, "Matrix")) {
+    balancing = .balancing_record()
+    balancing$reason = "candidate rejected"
+    on.exit({
+      model$lastDiagnostics$balancing = .balancing_result(balancing, accepted_linear)
+    }, add = TRUE)
+  }
   candidate = NULL
   if (!is.null(backend_preflight$adapter)) {
     candidate = .sparse_backend_solve(
@@ -3333,6 +3592,7 @@ sparse_check_budget = function(estimate, budget) {
       coefficient_matrix = coefficient_matrix,
       rhs = emitted$rhs,
       reduction = reduction,
+      balancing = balancing,
       model = model,
       structured_partition = structured_partition
     )
@@ -3341,7 +3601,7 @@ sparse_check_budget = function(estimate, budget) {
   } else {
     solution = solve_sparse_system(
       coefficient_matrix, emitted$rhs, backend = backend,
-      reduction = reduction
+      reduction = reduction, balancing = balancing
     )
   }
   .transaction_fault("convergence")
@@ -3400,6 +3660,7 @@ sparse_check_budget = function(estimate, budget) {
       stop(error)
     }
   )
+  accepted_linear = TRUE
   solution = accepted$solution
   true_residual = accepted$true_residual
   acceptance_diagnostics = accepted$retained_diagnostics
@@ -3465,6 +3726,9 @@ sparse_check_budget = function(estimate, budget) {
     cleanup_status = cleanup_status,
     column_permuted = length(column_order) > 0L,
     phase = phase,
+    peak_gc_bytes = if (isTRUE(measure)) {
+      max(before_bytes, matrix_bytes, solve_bytes, update_bytes)
+    } else NA_real_,
     index = index
   )
 }
@@ -3517,16 +3781,12 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     "Set reduction to 'auto', 'off', or 'on'"
   )
   backend = .gemodelr_match_arg(
-    backend, c(
-      "Matrix", "SuiteSparse", "SparseM", "StructuredSchur",
-      "StructuredSchurFGMRES", "StructuredSchurFGMRESCpp"
-    ), "solveModel", "backend", "Choose a registered sparse backend ID"
+    backend, .sparse_backend_ids, "solveModel", "backend",
+    "Choose a registered sparse backend ID"
   )
   if (identical(backend, "Matrix")) {
     .identity_guard_old_options("tabloToR.sparse.lu_order")
-    lu_order = suppressWarnings(as.integer(
-      getOption("GEModelR.sparse.lu_order", 3L)
-    )[1L])
+    lu_order = .sparse_integer_control(getOption("GEModelR.sparse.lu_order", 3L))
     if (is.na(lu_order) || lu_order < 0L || lu_order > 3L) {
       .gemodelr_abort_validation(
         "GEModelR.sparse.lu_order must be an integer from 0 to 3",
@@ -3561,13 +3821,19 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     # Metadata only: entries own no numeric factors or native pointers. R's
     # copy-on-modify lists isolate a failed transaction from committed state.
     state$.solver_cache = committed_state$.solver_cache
+    if (isTRUE(getOption("GEModelR.sparse.cache_positions", FALSE))) {
+      state$.emission_cache = committed_state$.emission_cache
+    }
   }
   state$data[intersect(names(state$data), model$sparseSpec$post_fields)] = NULL
   closure = model$closure
   if (is.null(closure)) closure = character()
   index_is_invalid = is.null(index) || !length(index) ||
     !setequal(index$closure_names, closure)
-  if (index_is_invalid) state$.solver_cache = list()
+  if (index_is_invalid) {
+    state$.solver_cache = list()
+    state$.emission_cache = NULL
+  }
   if (index_is_invalid && identical(model$loadedEngine, "sparse") &&
       is.environment(committed_state) && length(model$sparseSpec)) {
     index = sparse_build_index(model$sparseSpec, sparse_state_data(state))
@@ -3581,7 +3847,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     .check_tablo_assertions(model$sparseSpec$assertions, state, index,
                             phase = "initial")
   }
-  index = sparse_rebuild_columns(index, closure)
+  index = sparse_rebuild_columns(index, closure, model$.closureSwaps)
   index = sparse_select_simulation_index(
     index, model$sparseSpec, state, postsim = postsim
   )
@@ -3589,7 +3855,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
   budget = memory_budget
   if (is.null(budget) || !length(budget)) budget = model$memoryBudget
   if (!is.null(budget) && length(budget) &&
-      (!is.numeric(budget) || length(budget) != 1L ||
+      (!is.numeric(budget) || length(budget) != 1L || !is.null(dim(budget)) ||
        is.na(budget) || !is.finite(budget) || budget <= 0)) {
     .gemodelr_abort_validation(
       "Memory budget must be a positive finite number of bytes",
@@ -3620,24 +3886,18 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
       index$equation_count, index$endogenous_count
     ), call. = FALSE)
   }
-  structured_partition = NULL
-  if (backend %in% c("StructuredSchur", "StructuredSchurFGMRES")) {
-    if (!exists("sparse_gtap_elimination_partition", mode = "function")) {
-      stop("Structured sparse elimination helpers are unavailable",
-           call. = FALSE)
-    }
-    index$column_order = sparse_lhs_column_order(index, state)
-    if (is.null(index$column_order)) {
-      stop("StructuredSchur backend could not construct a column order",
-           call. = FALSE)
-    }
-    structured_partition = sparse_gtap_elimination_partition(index, state)
-  }
-  estimate = sparse_estimate_memory(
-    model, index, budget = budget, postsim = postsim, state = state,
-    backend = requested_backend, structured_partition = structured_partition
+  prepared = .sparse_memory_preflight(
+    model, index, state, budget, postsim, requested_backend
   )
+  index = prepared$index
+  structured_partition = prepared$partition
+  estimate = prepared$estimate
+  prepared = NULL
   sparse_check_budget(estimate, budget)
+  if (length(budget) && !is.null(structured_partition)) {
+    structured_partition$product_budget = budget -
+      (estimate$estimated_peak_bytes - estimate$estimated_factor_workspace_bytes)
+  }
   phase_metrics = list(
     matrix_seconds = 0,
     factor_solve_seconds = 0,
@@ -3646,6 +3906,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
     factor_solve_alloc_bytes = 0,
     update_alloc_bytes = 0
   )
+  peak_gc_bytes = if (isTRUE(diagnostics)) 0 else NA_real_
   start_time = proc.time()[[3L]]
   shocks = sparse_resolve_shocks(model, state, index)
   if (accepted_simulation) sparse_clear_omitted_shocks(state, index, shocks)
@@ -3662,7 +3923,9 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
   extrapolate_coefficients = extrapolate && length(coefficient_names) > 0L
   max_nnz = 0
   residual_history = list()
-  solver_diagnostics_history = list()
+  # Keep the latest detailed backend record. A full substep solution
+  # can be large. The separate residual history still covers every step.
+  last_solver_diagnostics = NULL
   capability_history = list()
   cleanup_history = list()
   for (iteration in seq_len(iter)) {
@@ -3704,9 +3967,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
         index = solved$index
         if (!is.null(solved$solver_diagnostics)) {
           if (!isTRUE(diagnostics)) solved$solver_diagnostics$solution = NULL
-          solver_diagnostics_history[[
-            if (isTRUE(diagnostics)) length(solver_diagnostics_history) + 1L else 1L
-          ]] = solved$solver_diagnostics
+          last_solver_diagnostics = solved$solver_diagnostics
         }
         if (!is.null(solved$capability_evidence)) {
           capability_history[[length(capability_history) + 1L]] =
@@ -3717,6 +3978,7 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
             solved$cleanup_status
         }
         if (!is.null(solved$phase)) {
+          peak_gc_bytes = max(peak_gc_bytes, solved$peak_gc_bytes, na.rm = TRUE)
           for (metric in names(phase_metrics)) {
             if (grepl("_seconds$", metric)) {
               phase_metrics[[metric]] = phase_metrics[[metric]] +
@@ -3751,15 +4013,15 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
             } else list(),
             capability_history = capability_history,
             cleanup_history = cleanup_history,
-            solver_diagnostics = if (length(solver_diagnostics_history)) {
-              solver_diagnostics_history[[length(solver_diagnostics_history)]]
-            } else NULL,
+            balancing = model$lastDiagnostics$balancing,
+            solver_diagnostics = last_solver_diagnostics,
+            emission_cache = state$.emission_stats,
             phase_allocations = phase_metrics,
             phase_seconds = phase_metrics[c(
               "matrix_seconds", "factor_solve_seconds", "update_seconds"
             )],
             dense_fallback = FALSE,
-            peak_gc_bytes = sparse_gc_bytes()
+            peak_gc_bytes = peak_gc_bytes
           )
         } else list()
         model$lastDiagnostics = .gemodelr_diagnostics_envelope(
@@ -3842,20 +4104,21 @@ sparse_solve_one_step = function(state, model, index, shocks, backend,
       status = "complete", scope = "solve", resources = "none retained"
     ),
     cleanup_history = cleanup_history,
-    solver_diagnostics = if (length(solver_diagnostics_history)) {
-      solver_diagnostics_history[[length(solver_diagnostics_history)]]
-    } else NULL,
+    balancing = model$lastDiagnostics$balancing,
+    solver_diagnostics = last_solver_diagnostics,
+    emission_cache = state$.emission_stats,
     phase_allocations = phase_metrics,
     phase_seconds = phase_metrics[c("matrix_seconds",
                                     "factor_solve_seconds", "update_seconds")],
     dense_fallback = FALSE,
     post_simulation_retained = isTRUE(postsim),
-    peak_gc_bytes = if (isTRUE(diagnostics)) sparse_gc_bytes() else NA_real_
+    peak_gc_bytes = peak_gc_bytes
   )
   postsim_record = list(
     engine = "sparse",
     requested_backend = requested_backend,
     state_data = sparse_state_data(state),
+    emission_cache = state$.emission_cache,
     structural_cache = if (is.environment(state)) {
       state$.solver_cache
     } else NULL,

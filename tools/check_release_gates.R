@@ -1060,7 +1060,9 @@ release_gate_provenance_reason = function(error) {
     "PROVENANCE_TOOL_MISSING", "PROVENANCE_TOOL_LOAD_FAILED",
     "PROVENANCE_EVIDENCE_MISSING", "PROVENANCE_CSV_INVALID",
     "PROVENANCE_COLUMNS_MISSING", "PROVENANCE_DUPLICATE_KEY",
-    "PROVENANCE_KEY_MISMATCH", "PROVENANCE_ROW_BLOCKING"
+    "PROVENANCE_KEY_MISMATCH", "PROVENANCE_ROW_BLOCKING", "PROVENANCE_ORIGIN_MISMATCH",
+    "PROVENANCE_GIT_EVIDENCE_MISSING", "PROVENANCE_HISTORY_INVALID", "PROVENANCE_BASE_INVALID",
+    "PROVENANCE_FIRST_COMMIT_MISMATCH", "PROVENANCE_SHA256_UNAVAILABLE"
   )
   if (code %in% allowed) code else "PROVENANCE_SOURCE_VALIDATION_FAILED"
 }
@@ -1093,7 +1095,7 @@ release_gate_validate_current_source = function(root, parseStatus) {
   }
   symbols = c(
     "provenance_columns", "provenance_collect_sources",
-    "provenance_read_csv", "provenance_validate_ledger",
+    "provenance_read_csv", "provenance_validate_inventory",
     "provenance_key_frame"
   )
   tool = tryCatch(
@@ -1115,7 +1117,7 @@ release_gate_validate_current_source = function(root, parseStatus) {
       inventory = tool$provenance_collect_sources(
         root, include_git = TRUE
       )
-      tool$provenance_validate_ledger(ledger, expected, inventory)
+      tool$provenance_validate_inventory(ledger, expected, inventory, root)
       list(expected = expected, ledger = ledger, inventory = inventory)
     },
     error = function(error) error
@@ -1203,7 +1205,8 @@ release_gate_validate_attribution = function(
   }
   fields = c(
     "Attribution-Schema-Version", "Inventory-Path", "Inventory-Row-Count",
-    "Inventory-Snapshot-MD5", "Upstream-Repository", "Upstream-Commit",
+    "Inventory-Snapshot-MD5", "Inventory-Review-Path", "Inventory-Review-MD5",
+    "Upstream-Repository", "Upstream-Commit",
     "Reviewer", "Review-Date"
   )
   markers = release_gate_single_markers(lines, fields)
@@ -1213,6 +1216,13 @@ release_gate_validate_attribution = function(
     )))
   }
   values = vapply(markers, `[[`, character(1), 1L)
+  history = "docs/provenance/INVENTORY-REVIEW.csv"
+  historyPath = release_gate_resolve_evidence_path(root, history)
+  if (is.null(historyPath)) {
+    return(list(error = release_gate_integrated_failure(
+      "ATTRIBUTION_EVIDENCE_MISSING", parseStatus, "attribution"
+    )))
+  }
   metadataMatches = identical(
     values[["Attribution-Schema-Version"]], "1"
   ) && identical(
@@ -1223,6 +1233,8 @@ release_gate_validate_attribution = function(
   ) && identical(
     values[["Inventory-Snapshot-MD5"]],
     unname(tools::md5sum(provenance$inventory_path)[[1L]])
+  ) && identical(values[["Inventory-Review-Path"]], history) && identical(
+    values[["Inventory-Review-MD5"]], unname(tools::md5sum(historyPath)[[1L]])
   ) && identical(
     values[["Upstream-Repository"]],
     rightsValues[["Upstream-Repository"]]
@@ -1233,6 +1245,17 @@ release_gate_validate_attribution = function(
   if (!metadataMatches) {
     return(list(error = release_gate_integrated_failure(
       "ATTRIBUTION_DESTINATION_MISMATCH", parseStatus, "attribution"
+    )))
+  }
+  historyOK = tryCatch({
+    toolPath = release_gate_resolve_evidence_path(root, "tools/provenance_inventory.R")
+    validator = release_gate_load_tool(toolPath, "provenance_validate_history")
+    validator$provenance_validate_history(root, provenance$inventory,
+                                         provenance$current_inventory)
+  }, error = function(e) FALSE)
+  if (!isTRUE(historyOK)) {
+    return(list(error = release_gate_integrated_failure(
+      "PROVENANCE_HISTORY_INVALID", parseStatus, "attribution"
     )))
   }
   roles = release_gate_markdown_table(lines, "## Reviewed role assignments")
@@ -1478,7 +1501,7 @@ release_gate_validate_name = function(root, parseStatus) {
         candidateVersion = NULL
         if (identical(version, "3")) {
           metadata = release_gate_resolve_evidence_path(root, "DESCRIPTION")
-          if (is.null(metadata)) stop("Missing patch release identity")
+          if (is.null(metadata)) stop("Missing release identity")
           candidateVersion = unname(read.dcf(metadata, fields = "Version")[1L, 1L])
         }
         tool$name_check_verify_report(path, require_review = TRUE,
@@ -1641,7 +1664,7 @@ release_gate_release_check_fresh = function(nameEvidence) {
 }
 
 
-release_gate_evaluate = function(root = ".") {
+release_gate_evaluate_records = function(root = ".") {
   root = normalizePath(root, mustWork = TRUE)
   rightsPath = release_gate_resolve_evidence_path(
     root, file.path("docs", "provenance", "RIGHTS.md")
@@ -1764,6 +1787,26 @@ release_gate_evaluate = function(root = ".") {
   )
 }
 
+
+# Evaluate the ordinary evidence first so a malformed inventory cannot
+# masquerade as an outstanding source review.
+release_gate_evaluate = function(root = ".") {
+  result = release_gate_evaluate_records(root)
+  if (!isTRUE(result$release_ready)) return(result)
+  path = release_gate_resolve_evidence_path(root, "tools/source_review.R")
+  status = tryCatch({
+    if (is.null(path)) stop("Missing source review verifier")
+    tool = release_gate_load_tool(path, "sourceReviewVerify")
+    tool$sourceReviewVerify(normalizePath(root, mustWork = TRUE))
+  }, error = function(e) "SOURCE_REVIEW_INVALID")
+  if (identical(status, "reviewed")) return(result)
+  pending = identical(status, "SOURCE_REVIEW_PENDING")
+  release_gate_result(
+    repository_state = if (pending) "blocked" else "invalid",
+    reason_codes = if (pending) status else "SOURCE_REVIEW_INVALID",
+    parse_status = c(result$parse_status, source = if (pending) "pending" else "fail")
+  )
+}
 
 release_gate_pkgdown_url = function(root) {
   candidate = file.path(root, "_pkgdown.yml")

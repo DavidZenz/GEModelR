@@ -1,7 +1,7 @@
 gtap12a_preflight_source = function() {
   testthat::skip_if_not(
     file.exists(testthat::test_path("..", "..", "DESCRIPTION")) &&
-      dir.exists(testthat::test_path("..", "..", "R")),
+      file.exists(testthat::test_path("..", "..", "R", "GEModel.R")),
     "Reference preflight tool tests require the package source tree"
   )
   path = testthat::test_path("..", "..", "benchmarks",

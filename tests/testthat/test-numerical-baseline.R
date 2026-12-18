@@ -242,7 +242,8 @@ test_that("optional OpenMP path matches serial native accumulation", {
   expect_equal(parallel$regional, serial$regional, tolerance = 1e-10)
   expect_equal(parallel$global_region, serial$global_region,
                tolerance = 1e-10)
-  expect_identical(parallel$diagnostics$threads_effective, 2L)
+  expectOpenmpBatchThreads(parallel$diagnostics$threads_effective,
+                           .GEModelR_schur_cpp_capabilities())
 })
 
 test_that("mocked optional unavailability emits the exact skip reason", {

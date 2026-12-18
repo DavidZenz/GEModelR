@@ -202,7 +202,9 @@ test_that("installed sweep executes the packaged child with RDS input", {
   state = benchmark_gap_build_install()
   on.exit(unlink(state$root, recursive = TRUE, force = TRUE), add = TRUE)
   inputs = benchmark_gap_three_region_files(state$root)
-  tablo = file.path(state$source_root, "tests", "testthat", "fixtures", "three-region.tab")
+  # Directory checks copy fixtures to the test directory independently
+  # of the library used to execute the benchmark drivers.
+  tablo = three_region_fixture_path()
   installed_sweep = benchmark_gap_script(state, "run_gtap12a_sweep.R")
   testthat::expect_true(startsWith(installed_sweep, file.path(state$library, "GEModelR")), info = installed_sweep)
   testthat::expect_identical(normalizePath(find.package("GEModelR", lib.loc = state$library), winslash = "/", mustWork = TRUE), state$installed_package)

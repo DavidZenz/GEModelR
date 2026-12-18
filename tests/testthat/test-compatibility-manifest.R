@@ -48,6 +48,8 @@ test_that("method signatures and source defaults are exact", {
   rownames(recorded) = NULL
 
   expect_identical(recorded, expected)
+  expect_identical(expected$signature[expected$name == "gtap"], "")
+  expect_identical(expected$defaults[expected$name == "gtap"], "")
   expect_identical(
     expected$defaults[expected$name == "loadData"],
     "inputData=<required>;engine=c(\"legacy\", \"sparse\")"

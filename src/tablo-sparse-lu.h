@@ -41,12 +41,19 @@ inline TabloCscView tablo_csc_view(SEXP matrix_sexp,
   if (!(matrix.is("dgCMatrix") || matrix.is("dtCMatrix"))) {
     Rcpp::stop("%s must inherit from dgCMatrix or dtCMatrix", name);
   }
-  Rcpp::IntegerVector dim = matrix.slot("Dim");
-  Rcpp::IntegerVector p = matrix.slot("p");
-  Rcpp::IntegerVector i = matrix.slot("i");
-  Rcpp::NumericVector x = matrix.slot("x");
+  SEXP dim_sexp = matrix.slot("Dim");
+  SEXP p_sexp = matrix.slot("p");
+  SEXP i_sexp = matrix.slot("i");
+  SEXP x_sexp = matrix.slot("x");
+  if (TYPEOF(dim_sexp) != INTSXP || TYPEOF(p_sexp) != INTSXP ||
+      TYPEOF(i_sexp) != INTSXP || TYPEOF(x_sexp) != REALSXP) {
+    Rcpp::stop("%s has incompatible CSC slot types", name);
+  }
+  Rcpp::IntegerVector dim(dim_sexp), p(p_sexp), i(i_sexp);
+  Rcpp::NumericVector x(x_sexp);
   if (dim.size() != 2 || dim[0] < 0 || dim[1] < 0 ||
-      p.size() != dim[1] + 1 || i.size() != x.size()) {
+      p.size() != static_cast<R_xlen_t>(dim[1]) + 1 ||
+      i.size() != x.size() || i.size() > std::numeric_limits<int>::max()) {
     Rcpp::stop("%s has inconsistent CSC slots", name);
   }
   if ((expected_rows >= 0 && dim[0] != expected_rows) ||
@@ -56,10 +63,16 @@ inline TabloCscView tablo_csc_view(SEXP matrix_sexp,
   if (p[0] != 0 || p[dim[1]] != i.size()) {
     Rcpp::stop("%s has invalid CSC pointers", name);
   }
-  for (int column = 0; column < dim[1]; ++column) {
-    if (p[column] > p[column + 1]) {
-      Rcpp::stop("%s has decreasing CSC pointers", name);
+  // Check the entire pointer array before using any entry to index i or x.
+  // An oversized interior pointer can otherwise read past the slot buffers
+  // before the following column reveals that the pointers decrease.
+  for (R_xlen_t column = 0; column < p.size(); ++column) {
+    if (p[column] < 0 || p[column] > i.size() ||
+        (column > 0 && p[column] < p[column - 1])) {
+      Rcpp::stop("%s has invalid or decreasing CSC pointers", name);
     }
+  }
+  for (int column = 0; column < dim[1]; ++column) {
     int previous = -1;
     for (int position = p[column]; position < p[column + 1]; ++position) {
       int row = i[position];
@@ -228,66 +241,101 @@ inline TabloSparseLUView tablo_sparse_lu_view(SEXP factor, const char *name) {
   return tablo_sparse_lu_raw_view(factor, name);
 }
 
-inline void tablo_sparse_lu_solve_inplace(const TabloSparseLUView &factor,
-                                          double *values, int nrhs,
-                                          std::vector<double> &workspace) {
+enum class TabloSparseLUStatus { ok, nonfinite_rhs, nonfinite_solution };
+
+// Keep RHS values adjacent while visiting a triangular coefficient. Tiling
+// bounds scratch memory even when a caller supplies thousands of RHS columns.
+const int tablo_sparse_lu_rhs_tile = 32;
+
+inline std::size_t tablo_sparse_lu_workspace_size(int n, int nrhs) {
+  return static_cast<std::size_t>(n) *
+    std::min(nrhs, tablo_sparse_lu_rhs_tile);
+}
+
+// No allocation, R API, or exceptions: also used by prepared OpenMP workers.
+inline TabloSparseLUStatus tablo_sparse_lu_solve_tile(
+    const TabloSparseLUView &factor, double *values, int width,
+    double *workspace) noexcept {
   const int n = factor.n;
-  tablo_checked_product(static_cast<std::size_t>(n),
-                        static_cast<std::size_t>(nrhs),
-                        "sparse LU workspace");
-  workspace.resize(static_cast<std::size_t>(n) * nrhs);
-  for (int rhs = 0; rhs < nrhs; ++rhs) {
+  for (int rhs = 0; rhs < width; ++rhs) {
     for (int row = 0; row < n; ++row) {
       double value = values[factor.p[row] + static_cast<std::size_t>(n) * rhs];
       if (!std::isfinite(value)) {
-        Rcpp::stop("Sparse LU right-hand side contains non-finite values");
+        return TabloSparseLUStatus::nonfinite_rhs;
       }
-      workspace[row + static_cast<std::size_t>(n) * rhs] = value;
+      workspace[static_cast<std::size_t>(row) * width + rhs] = value;
     }
   }
 
   for (int column = 0; column < n; ++column) {
     const double diagonal = factor.diagonal_l[column];
-    for (int rhs = 0; rhs < nrhs; ++rhs) {
-      workspace[column + static_cast<std::size_t>(n) * rhs] /= diagonal;
+    double *source = workspace + static_cast<std::size_t>(column) * width;
+    if (diagonal != 1.0) {
+      for (int rhs = 0; rhs < width; ++rhs) source[rhs] /= diagonal;
     }
     for (int position = factor.L.p[column];
          position < factor.L.p[column + 1]; ++position) {
       int row = factor.L.i[position];
       if (row <= column) continue;
       double coefficient = factor.L.x[position];
-      for (int rhs = 0; rhs < nrhs; ++rhs) {
-        workspace[row + static_cast<std::size_t>(n) * rhs] -= coefficient *
-          workspace[column + static_cast<std::size_t>(n) * rhs];
+      double *target = workspace + static_cast<std::size_t>(row) * width;
+      for (int rhs = 0; rhs < width; ++rhs) {
+        target[rhs] -= coefficient * source[rhs];
       }
     }
   }
 
   for (int column = n - 1; column >= 0; --column) {
     const double diagonal = factor.diagonal_u[column];
-    for (int rhs = 0; rhs < nrhs; ++rhs) {
-      workspace[column + static_cast<std::size_t>(n) * rhs] /= diagonal;
+    double *source = workspace + static_cast<std::size_t>(column) * width;
+    if (diagonal != 1.0) {
+      for (int rhs = 0; rhs < width; ++rhs) source[rhs] /= diagonal;
     }
     for (int position = factor.U.p[column];
          position < factor.U.p[column + 1]; ++position) {
       int row = factor.U.i[position];
       if (row >= column) continue;
       double coefficient = factor.U.x[position];
-      for (int rhs = 0; rhs < nrhs; ++rhs) {
-        workspace[row + static_cast<std::size_t>(n) * rhs] -= coefficient *
-          workspace[column + static_cast<std::size_t>(n) * rhs];
+      double *target = workspace + static_cast<std::size_t>(row) * width;
+      for (int rhs = 0; rhs < width; ++rhs) {
+        target[rhs] -= coefficient * source[rhs];
       }
     }
   }
 
-  for (int rhs = 0; rhs < nrhs; ++rhs) {
+  for (int rhs = 0; rhs < width; ++rhs) {
     for (int row = 0; row < n; ++row) {
-      double value = workspace[row + static_cast<std::size_t>(n) * rhs];
+      double value = workspace[static_cast<std::size_t>(row) * width + rhs];
       if (!std::isfinite(value)) {
-        Rcpp::stop("Sparse LU solve produced non-finite values");
+        return TabloSparseLUStatus::nonfinite_solution;
       }
       values[factor.q[row] + static_cast<std::size_t>(n) * rhs] = value;
     }
+  }
+  return TabloSparseLUStatus::ok;
+}
+
+inline void tablo_sparse_lu_solve_inplace(const TabloSparseLUView &factor,
+                                          double *values, int nrhs,
+                                          std::vector<double> &workspace) {
+  tablo_checked_product(static_cast<std::size_t>(factor.n),
+                        static_cast<std::size_t>(nrhs),
+                        "sparse LU right-hand side");
+  workspace.resize(tablo_sparse_lu_workspace_size(factor.n, nrhs));
+  for (int first = 0; first < nrhs;) {
+    Rcpp::checkUserInterrupt();
+    int width = std::min(tablo_sparse_lu_rhs_tile, nrhs - first);
+    TabloSparseLUStatus status = tablo_sparse_lu_solve_tile(
+      factor, values + static_cast<std::size_t>(factor.n) * first,
+      width, workspace.data()
+    );
+    if (status == TabloSparseLUStatus::nonfinite_rhs) {
+      Rcpp::stop("Sparse LU right-hand side contains non-finite values");
+    }
+    if (status == TabloSparseLUStatus::nonfinite_solution) {
+      Rcpp::stop("Sparse LU solve produced non-finite values");
+    }
+    first += width;
   }
 }
 

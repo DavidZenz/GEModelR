@@ -39,6 +39,19 @@ test_that("public source checks cannot bypass private evidence or history", {
     "history without private development paths")
 })
 
+test_that("the archive excludes provenance tests that require development history", {
+  root = testthat::test_path("..", "..")
+  path = file.path(root, "tests", "testthat", "test-provenance-inventory.R")
+  expect_true(file.exists(path))
+  rules = readLines(file.path(root, ".Rbuildignore"), warn = FALSE)
+  excluded = function(file) {
+    any(vapply(rules[nzchar(rules)], grepl, logical(1), x = file,
+               perl = TRUE, ignore.case = TRUE))
+  }
+  expect_true(excluded("tests/testthat/test-provenance-inventory.R"))
+  expect_false(excluded("tests/testthat/test-gtap.R"))
+})
+
 test_that("source runner requires explicit modes and complete source groups", {
   tool = sourceModeTool()
   root = tempfile("source-mode-incomplete-")

@@ -4,8 +4,21 @@
 
 `model$saveState(file)` is the supported persistence entry point. It writes one
 plain-list payload with `saveRDS(payload, file, version = 3L)`. The payload uses
-schema identifier `gemodel-logical-state` and schema version 1. Its top-level
-allowlist is:
+schema identifier `gemodel-logical-state` and schema version 1 for whole-variable
+closures. Active coordinate overrides use schema version 2, which adds a
+`swaps` list with paired canonical `endo` and `exo` labels. Restoration rebuilds
+the base closure, validates the pairs against the loaded sets and checks that
+shocks still belong to exogenous coordinates. Earlier readers require a
+checkpoint with no active swaps.
+
+The saved shocks come from the next simulation's input, even if direct
+`variableValues` assignment replaced a previous scenario. Multiple spellings
+of one coordinate are summed before checking its closure role. The loader
+checks each index against the reconstructed sets. Sparse exogenous variables
+that were never shocked can retain their initial missing values after a solve.
+Legacy models with an empty closure can still infer whole variables from shocks.
+
+Both versions use these shared fields.
 
 - `schema` and `schema_version`;
 - `package_lineage`, containing exact package name, version, and source-lineage
@@ -35,10 +48,15 @@ allowlists against that reconstructed model. An existing receiver is not
 mutated unless every validation and reconstruction step completes.
 
 Current files must carry the exact installed package name and version plus the
-reviewed source-lineage fingerprint. GEModelR 0.1.1 also restores schema-1
-checkpoints written by GEModelR 0.1.0 with that exact lineage fingerprint.
-The only pre-rename predecessor accepted is the exact tagged predecessor package
-name, version, and fingerprint in
+reviewed source-lineage fingerprint. GEModelR 0.2.0 also reads schema 1
+files written by GEModelR 0.1.0 and 0.1.1 with that same fingerprint. These
+versions cannot supply schema 2 swaps. When restoring legacy 0.1.0 files,
+an extra update iterator is discarded only if the stored levels and accepted
+data agree with the final member of its reconstructed domain. Saving again
+writes the current GEModelR version.
+
+The only predecessor package accepted is the exact
+tagged predecessor package name, version, and fingerprint in
 `migration/predecessor-fingerprints.dcf`, whose lineage must be reviewed and
 whose reachability must be approved. Missing, untagged, malformed, stale, or
 unallowlisted lineage is rejected before receiver mutation. An accepted

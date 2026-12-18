@@ -415,6 +415,7 @@ function sourcePolicy(root, manifest) {
     fail("SOURCE_POLICY_INCOMPLETE");
   }
   if (policy.include.some((name) => /^(?:\.planning|\.codex|\.claude|\.agents|\.aws|\.ssh|\.gsd)(?:\/|$)/i.test(name) ||
+      /^inst\/migration\/(?:identity-reseal-review\.dcf|serialization-current(?:-review\.dcf|\.patch)|source-identity-review\.dcf)$/i.test(name) ||
       /^docs\/(?:release|provenance)(?:\/|$)/i.test(name) || /(?:^|\/)(?:\.RData|\.Rhistory|\.Renviron)$/i.test(name))) {
     fail("PRIVATE_SOURCE_INCLUDED");
   }
@@ -431,6 +432,87 @@ function sourcePolicy(root, manifest) {
   return { policy, digest: sha256(bytes) };
 }
 
+// Pin the published tip and its release tags in the private packet inventory.
+// Fetch only reachable public objects into the empty projection repository.
+const parentRecord = "private/support/public-parent.json";
+
+function previousTags(repository) {
+  return git(repository, ["for-each-ref", "--sort=refname", "--format=%(refname) %(objectname)", "refs/tags"])
+    .trim().split("\n").filter(Boolean).map((line) => {
+      const [ref, oid] = line.split(" ");
+      if (!/^refs\/tags\/v[0-9]+(?:[.-][0-9]+)+$/.test(ref) || !OID.test(oid)) fail("INVALID_PUBLIC_TAG");
+      return { ref, oid };
+    });
+}
+
+function importPublicHistory(root, repository, manifest, options) {
+  if (!options.publicBase || !OID.test(options.publicParent || "")) fail("INVALID_PUBLIC_PARENT");
+  const base = fs.realpathSync(options.publicBase);
+  const parent = options.publicParent;
+  if (!fs.lstatSync(path.join(base, ".git")).isDirectory() ||
+      git(base, ["symbolic-ref", "-q", "HEAD"]).trim() !== "refs/heads/main" ||
+      git(base, ["rev-parse", "HEAD"]).trim() !== parent ||
+      git(base, ["rev-parse", "--is-shallow-repository"]).trim() !== "false" ||
+      git(base, ["status", "--porcelain", "--untracked-files=all"]).trim()) fail("INVALID_PUBLIC_PARENT");
+  const tags = previousTags(base);
+  if (!tags.length || tags.some(({ ref }) => ref === "refs/tags/" + manifest.intended_tag)) {
+    fail("INVALID_PUBLIC_TAG");
+  }
+  const ancestry = new Set(git(base, ["rev-list", parent]).trim().split("\n"));
+  const development = readPacketFile(root, "private/support/source-origin.txt").toString("utf8");
+  if (git(development, ["rev-list", manifest.source_commit]).trim().split("\n").some(id => ancestry.has(id)) ||
+      git(base, ["rev-list", "--objects", parent]).split("\n")
+        .some(line => /^[a-f0-9]+ (?:\.planning|docs\/(?:provenance|release))(?:\/|$)/.test(line))) {
+    fail("PRIVATE_HISTORY_INCLUDED");
+  }
+  for (const { ref } of tags) {
+    if (!ancestry.has(git(base, ["rev-parse", ref + "^{commit}"]).trim())) fail("INVALID_PUBLIC_TAG");
+  }
+  const previous = parseDescription(git(base, ["show", parent + ":DESCRIPTION"], null));
+  if (!tags.some(({ ref }) => ref === "refs/tags/v" + previous.version)) fail("INVALID_PUBLIC_TAG");
+  const before = previous.version.split(/[.-]/).map(Number);
+  const next = manifest.version.split(/[.-]/).map(Number);
+  let difference = 0;
+  for (let i = 0; i < Math.max(before.length, next.length) && !difference; i++) {
+    difference = (next[i] || 0) - (before[i] || 0);
+  }
+  if (!(difference > 0)) fail("PUBLIC_VERSION_NOT_NEWER");
+  git(repository, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", base,
+    "refs/heads/main", ...tags.map(({ ref }) => ref + ":" + ref)]);
+  if (git(repository, ["rev-parse", "FETCH_HEAD"]).trim() !== parent ||
+      json(previousTags(repository)) !== json(tags)) fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
+  git(repository, ["update-ref", "refs/heads/main", parent]);
+  writeFile(root, parentRecord, json({ parent, tags }));
+}
+
+function verifyPublicHistory(root, repository, manifest) {
+  const parents = git(repository, ["show", "-s", "--format=%P", "HEAD"]).trim();
+  let prior = { parent: "", tags: [] };
+  if (fs.existsSync(path.join(root, parentRecord))) {
+    prior = JSON.parse(readPacketFile(root, parentRecord));
+    if (!OID.test(prior.parent) || !Array.isArray(prior.tags) || !prior.tags.length) {
+      fail("INVALID_PUBLIC_PARENT");
+    }
+  }
+  if (parents !== prior.parent || git(repository, ["symbolic-ref", "-q", "HEAD"]).trim() !== "refs/heads/main" ||
+      git(repository, ["rev-parse", "--is-shallow-repository"]).trim() !== "false" ||
+      git(repository, ["rev-list", "--max-parents=0", "HEAD"]).trim().split("\n").length !== 1) {
+    fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
+  }
+  const allowed = new Set(["refs/heads/main", "refs/tags/" + manifest.intended_tag]);
+  for (const { ref, oid } of prior.tags) {
+    if (!/^refs\/tags\/v[0-9]+(?:[.-][0-9]+)+$/.test(ref) || !OID.test(oid) || allowed.has(ref) ||
+        git(repository, ["rev-parse", ref]).trim() !== oid) fail("INVALID_PUBLIC_TAG");
+    allowed.add(ref);
+  }
+  const refs = git(repository, ["for-each-ref", "--format=%(refname)"]).trim().split("\n");
+  if (refs.some(ref => !allowed.has(ref))) fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
+  if (refs.includes("refs/tags/" + manifest.intended_tag) &&
+      git(repository, ["rev-parse", "refs/tags/" + manifest.intended_tag + "^{commit}"]).trim() !== manifest.public_source_commit) {
+    fail("TAG_SOURCE_CONFLICT");
+  }
+}
+
 function verifyPublicSource(root, manifest) {
   const { policy, digest } = sourcePolicy(root, manifest);
   if (digest !== manifest.source_policy_sha256) fail("SOURCE_POLICY_CHANGED");
@@ -440,18 +522,10 @@ function verifyPublicSource(root, manifest) {
       fs.lstatSync(path.join(repository, ".git")).isSymbolicLink() ||
       git(repository, ["rev-parse", "HEAD"]).trim() !== manifest.public_source_commit ||
       git(repository, ["rev-parse", "HEAD^{tree}"]).trim() !== manifest.public_source_tree ||
-      git(repository, ["rev-list", "--count", "--all"]).trim() !== "1" ||
       git(repository, ["remote"]).trim() !== "") {
     fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
   }
-  const refs = git(repository, ["for-each-ref", "--format=%(refname)"]).trim().split("\n").filter(Boolean);
-  if (refs.some((ref) => !["refs/heads/main", "refs/tags/" + manifest.intended_tag].includes(ref))) {
-    fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
-  }
-  if (refs.includes("refs/tags/" + manifest.intended_tag) &&
-      git(repository, ["rev-parse", "refs/tags/" + manifest.intended_tag + "^{commit}"]).trim() !== manifest.public_source_commit) {
-    fail("TAG_SOURCE_CONFLICT");
-  }
+  verifyPublicHistory(root, repository, manifest);
   const expected = manifest.source_entries.filter((entry) => policy.include.includes(entry.path));
   if (JSON.stringify(selectedTree(repository, manifest.public_source_commit)) !== JSON.stringify(expected)) {
     fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
@@ -475,6 +549,9 @@ function stagePublicSource(options) {
     // SHA-1 is Git's original format; avoid newer init options on older clients.
     git(repository, ["init", "--quiet", ...(algorithm === "sha256" ? ["--object-format=sha256"] : [])]);
     git(repository, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    if (options.publicBase !== undefined || options.publicParent !== undefined) {
+      importPublicHistory(root, repository, manifest, options);
+    }
     for (const entry of manifest.source_entries.filter((item) => policy.include.includes(item.path))) {
       writeFile(repository, entry.path, readPacketFile(root, "private/source/" + entry.path),
         entry.mode === "100755" ? 0o755 : 0o644);
@@ -503,6 +580,7 @@ function stagePublicSource(options) {
       public_source_tree: manifest.public_source_tree, review_sha256: manifest.content_sha256 };
   } catch (error) {
     fs.rmSync(repository, { recursive: true, force: true });
+    fs.rmSync(path.join(root, parentRecord), { force: true });
     fs.rmSync(path.join(root, "private/support/public-reachable-objects.txt"), { force: true });
     throw error;
   }
@@ -767,7 +845,8 @@ function main(argv) {
   const command = argv[0];
   const allowed = command === "prepare" ? ["--source-ref", "--output", "--tag"] :
     command === "qualify" ? ["--packet", "--library"] :
-    ["verify", "stage-public-source"].includes(command) ? ["--packet"] : [];
+    command === "stage-public-source" ? ["--packet", "--public-base", "--public-parent"] :
+    command === "verify" ? ["--packet"] : [];
   if (!allowed.length) fail("INVALID_COMMAND");
   const values = {};
   let forPublication = false;
@@ -783,7 +862,8 @@ function main(argv) {
   }
   const result = command === "prepare" ? prepareReleasePacket({
     sourceRef: values["--source-ref"], output: values["--output"], tag: values["--tag"]
-  }) : command === "stage-public-source" ? stagePublicSource({ packet: values["--packet"] }) :
+  }) : command === "stage-public-source" ? stagePublicSource({ packet: values["--packet"],
+    publicBase: values["--public-base"], publicParent: values["--public-parent"] }) :
     command === "qualify" ? qualifyReleasePacket({ packet: values["--packet"], library: values["--library"] }) :
       verifyReleasePacket({ packet: values["--packet"], forPublication });
   process.stdout.write(json(result));

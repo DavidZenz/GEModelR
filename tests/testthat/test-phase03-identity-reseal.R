@@ -113,7 +113,7 @@ test_that("qualification transcript validation is exact and fail-closed", {
 
 test_that("final-tree check is read-only across an actual tracked Git lifecycle", {
   tool = loadIdentityResealTool()
-  source_root = normalizePath(testthat::test_path("..", ".."), mustWork = TRUE)
+  source_root = reviewedSource()
   root = tempfile("identity-reseal-tree-")
   dir.create(root, recursive = TRUE)
   on.exit(unlink(root, recursive = TRUE, force = TRUE), add = TRUE)

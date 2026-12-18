@@ -1,5 +1,6 @@
 #include <Rcpp.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <iomanip>
 #include <memory>
@@ -15,9 +16,14 @@
 Rcpp::List GEModelR_schur_cpp_capabilities() {
 #ifdef _OPENMP
   const bool openmp = true;
-  const int max_threads = omp_get_max_threads();
+  const bool dynamic = omp_get_dynamic() != 0;
+  int max_threads = omp_get_max_threads();
+#if _OPENMP >= 200805
+  max_threads = std::min(max_threads, omp_get_thread_limit());
+#endif
 #else
   const bool openmp = false;
+  const bool dynamic = false;
   const int max_threads = 1;
 #endif
   return Rcpp::List::create(
@@ -26,6 +32,7 @@ Rcpp::List GEModelR_schur_cpp_capabilities() {
     Rcpp::Named("lapack") = true,
     Rcpp::Named("openmp") = openmp,
     Rcpp::Named("max_threads") = max_threads,
+    Rcpp::Named("dynamic_threads") = dynamic,
     Rcpp::Named("kernels") = Rcpp::CharacterVector::create(
       "sparse_lu_solve", "schur_global", "schur_batch",
       "dense_lu", "pattern_hash"
@@ -64,7 +71,8 @@ SEXP GEModelR_sparse_lu_solve(SEXP factor_sexp, SEXP rhs_sexp) {
   if (!Rf_isReal(rhs_sexp) && !Rf_isInteger(rhs_sexp)) {
     Rcpp::stop("Sparse LU rhs must be numeric");
   }
-  Rcpp::NumericVector rhs = Rcpp::clone(Rcpp::as<Rcpp::NumericVector>(rhs_sexp));
+  Rcpp::NumericVector rhs = Rcpp::as<Rcpp::NumericVector>(rhs_sexp);
+  if (Rf_isReal(rhs_sexp)) rhs = Rcpp::clone(rhs);
   SEXP dim_sexp = Rf_getAttrib(rhs, R_DimSymbol);
   int nrhs = 1;
   bool matrix = !Rf_isNull(dim_sexp);
@@ -100,7 +108,7 @@ Rcpp::CharacterVector GEModelR_sparse_pattern_hash(SEXP matrix_sexp) {
   tablo_hash_mix(first, static_cast<std::uint64_t>(matrix.ncol));
   tablo_hash_mix(second, static_cast<std::uint64_t>(matrix.ncol));
   tablo_hash_mix(second, static_cast<std::uint64_t>(matrix.nrow));
-  for (int column = 0; column <= matrix.ncol; ++column) {
+  for (R_xlen_t column = 0; column <= matrix.ncol; ++column) {
     tablo_hash_mix(first, static_cast<std::uint64_t>(matrix.p[column]));
     tablo_hash_mix(second,
                    static_cast<std::uint64_t>(matrix.p[column]) +

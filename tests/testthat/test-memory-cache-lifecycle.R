@@ -38,6 +38,15 @@ test_that("public Schur memory guards reject known dense storage before assembly
   model$setShocks(c("a[c1,r1]" = 1, "b[i1,r1]" = 1, "d[]" = 1))
   partition = function(index, state) list(stages = list(NULL),
     external = sparse_external_block_partition(index, state))
+  generic = model$estimateMemory("sparse", FALSE)
+  before = model$lastDiagnostics
+  reported = with_mocked_bindings(
+    model$estimateMemory("sparse", FALSE, backend = "StructuredSchurFGMRESCpp"),
+    sparse_gtap_elimination_partition = partition, .package = "GEModelR")
+  expect_identical(model$lastDiagnostics, before)
+  expect_gt(reported$estimated_peak_bytes, generic$estimated_peak_bytes)
+  expect_error(model$estimateMemory("sparse", FALSE, backend = "missing"),
+               class = "GEModelR_validation_error")
   estimate = NULL
   check = sparse_check_budget
   with_mocked_bindings(
@@ -50,6 +59,8 @@ test_that("public Schur memory guards reject known dense storage before assembly
       check(value, budget)
     }, .package = "GEModelR")
   expect_gte(estimate$estimated_peak_bytes, 16 * 768^2)
+  expect_identical(estimate$estimated_peak_bytes, reported$estimated_peak_bytes)
+  expect_identical(estimate$estimated_schur_bytes, reported$estimated_schur_bytes)
   expect_false(isTRUE(model$lastDiagnostics$accepted_numerical_state))
 })
 
@@ -106,4 +117,86 @@ test_that("requested detailed reference diagnostics retain their solution field"
   expect_length(model$lastDiagnostics$solver_diagnostics$solution,
                  length(model$solution))
   expect_true(all(is.finite(model$lastDiagnostics$solver_diagnostics$solution)))
+})
+
+test_that("multi-step diagnostics retain the most recent solve and all residuals", {
+  model = make_cpp_structured_model()
+  partition = function(index, state) list(stages = list(NULL),
+    external = sparse_external_block_partition(index, state))
+  step = sparse_solve_one_step
+  calls = 0L
+  previous = NULL
+  with_mocked_bindings(
+    model$solveModel(iter = 2L, steps = c(1L, 3L), engine = "sparse",
+      postsim = FALSE, backend = "StructuredSchurFGMRES", diagnostics = TRUE,
+      output = "compact"),
+    sparse_gtap_elimination_partition = partition,
+    sparse_solve_one_step = function(...) {
+      current = step(...)
+      calls <<- calls + 1L
+      previous <<- current$solver_diagnostics
+      current
+    }, .package = "GEModelR")
+  expect_equal(calls, 8L)
+  expect_length(model$lastDiagnostics$true_residual_history, calls)
+  expect_length(previous$solution, length(model$solution))
+  expect_identical(model$lastDiagnostics$solver_diagnostics, previous)
+  expect_true(all(is.finite(previous$solution)))
+})
+
+test_that("a second memory check uses surviving rows and promoted global pairs", {
+  p = list(external = list(row_group = c(0L, rep(1L, 10), 2L),
+    commodity_count = 1L, region_count = 1L, global_group = 2L),
+    swap_columns = c(2L, 3L))
+  be = "StructuredSchurFGMRES"
+  initial = sparse_schur_memory(p, be)
+  p$preflight = list(backend = be, estimated_schur_bytes = initial,
+    estimated_peak_bytes = 1e5 + sum(unlist(initial)),
+    estimated_factor_workspace_bytes = 1e5, budget_bytes = 1e6)
+  rows = c(0L, 1L, 2L, 2L)
+  A = Matrix::Diagonal(4L)
+  records = list(list(A = A, rhs = 1:4, n_groups = 1L), list(A = A, rhs = 1:4))
+  final = .sparse_reduced_memory(p, records, A, 1:4, rows)
+  expect_identical(final$stage, "post-elimination")
+  expect_equal(final$estimated_schur_bytes$dense_matrix_bytes, 8 * (1 + 4))
+  expect_gte(final$reconstruction_bytes, as.numeric(object.size(records[[2]])))
+  expect_lt(final$estimated_peak_bytes, p$preflight$estimated_peak_bytes)
+  p$preflight$budget_bytes = final$estimated_peak_bytes - 1
+  expect_error(.sparse_reduced_memory(p, records, A, 1:4, rows), "post-elimination")
+  p$preflight$budget_bytes = final$estimated_peak_bytes
+  expect_equal(.sparse_reduced_memory(p, records, A, 1:4, rows)$estimated_peak_bytes,
+               final$estimated_peak_bytes)
+})
+
+test_that("Matrix estimates reserve space for scaled retries and disclose ordering", {
+  model = make_three_region_model()
+  withr::local_options(list(GEModelR.sparse.lu_order = 2L))
+  estimate = model$estimateMemory("sparse", FALSE)
+  expect_true(estimate$factor_fill_uncertain)
+  expect_gt(estimate$estimated_retry_bytes, estimate$estimated_factor_workspace_bytes)
+  expect_identical(estimate$ordering, "explicit 2")
+  expect_identical(estimate$stage, "preflight")
+  withr::local_options(list(GEModelR.sparse.cache_positions = 1))
+  expect_error(model$estimateMemory("sparse", FALSE), "cache_positions")
+})
+
+test_that("loadTablo shares parsed statements and keeps the sparse fallback", {
+  parser = tabloToStatements
+  count = 0L
+  counted = function(...) {
+    count <<- count + 1L
+    parser(...)
+  }
+  m = GEModel$new()
+  path = three_region_fixture_path()
+  with_mocked_bindings(m$loadTablo(path), tabloToStatements = counted,
+                       .package = "GEModelR")
+  expect_identical(count, 1L)
+  n = GEModel$new()
+  with_mocked_bindings(n$loadTablo(path), tabloToStatements = counted,
+                       processTablo = function(...) stop("legacy unavailable"),
+                       .package = "GEModelR")
+  expect_identical(count, 2L)
+  expect_identical(m$tabloStatements, n$tabloStatements)
+  expect_identical(m$sparseSpec, n$sparseSpec)
 })

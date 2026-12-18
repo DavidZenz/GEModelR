@@ -59,7 +59,11 @@ test_that("bounded OpenMP Schur batches match serial execution", {
   expect_equal(parallel$regional, serial$regional, tolerance = 1e-10)
   expect_equal(parallel$global_region, serial$global_region,
                tolerance = 1e-10)
-  expect_equal(parallel$diagnostics$threads_effective, 2L)
+  expectOpenmpBatchThreads(parallel$diagnostics$threads_effective, capabilities)
+  if (capabilities$max_threads == 1L) {
+    expect_error(.sparse_schur_cpp_runtime$require(threads = 2L),
+                 "native maximum is 1")
+  }
   expect_gte(parallel$diagnostics$threads_effective, 1L)
   expect_lte(parallel$diagnostics$threads_effective,
              capabilities$max_threads)
@@ -81,4 +85,24 @@ test_that("third-party CI flags do not select a package native profile", {
   expect_true(is.finite(caps$max_threads) && caps$max_threads >= 1L)
   withr::local_envvar(c(GEModelR_TEST_LIBRARY = "package-owned-test-library"))
   expect_error(nativeOpenmpExpectation(), "GEModelR_EXPECT_OPENMP.*required or forbidden")
+})
+
+test_that("native diagnostics reflect actual workers for single-region batches", {
+  caps = nativeOpenmpCapabilities()
+  requested = min(2L, caps$max_threads)
+  withr::local_options(list(GEModelR.sparse.schur_cpp_threads = requested,
+                            GEModelR.sparse.schur_region_batch_size = 1L))
+  m = make_cpp_structured_model()
+  testthat::with_mocked_bindings(
+    m$solveModel(iter = 1, steps = 1, engine = "sparse", postsim = FALSE,
+                 diagnostics = TRUE, backend = "StructuredSchurFGMRESCpp"),
+    sparse_gtap_elimination_partition = function(index, state) {
+      list(stages = list(NULL), external = sparse_external_block_partition(index, state))
+    },
+    .package = "GEModelR"
+  )
+  expect_equal(unname(m$solution), 1:7, tolerance = 1e-8)
+  expect_identical(m$lastDiagnostics$native$threads_requested, requested)
+  expect_identical(m$lastDiagnostics$native$threads_effective_max, 1L)
+  expect_identical(m$lastDiagnostics$effective_thread_count, 1L)
 })

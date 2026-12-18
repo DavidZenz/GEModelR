@@ -47,3 +47,10 @@ The bundled [dependency audit](inst/compatibility/DEPENDENCY-LICENSE-AUDIT.md)
 records the compatible runtime/native license scope. Detailed source/rights
 review history remains in the development repository; publication authority
 and exact release qualification are separate.
+
+## Acknowledgements
+
+The seven accounting checks in `model$gtap()$checkBalance()` were inspired
+by *GTAP in R: examples* (Polish Economic Institute, December 2026).
+GEModelR implements the checks independently and reports transport margin
+imbalances by commodity.

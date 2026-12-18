@@ -36,20 +36,25 @@ test_that("checked-in identity records match exact human-approved values", {
     "Branch-Settings-Authorization: not-authorized",
     "Release-Authorization: not-authorized"
   ) %in% repository))
+  version = unname(read.dcf(file.path(root, "DESCRIPTION"), fields = "Version")[1L, 1L])
   expect_true(all(c(
-    "Name-Evidence-Version: 2",
-    "Reviewer: Codex automated technical review (maintainer-requested)",
+    "Name-Evidence-Version: 3",
+    "Check-Kind: release",
+    paste("Patch-Release-Version:", version),
+    "Reviewer: David Zenz",
     "Authorized-Repository: DavidZenz/GEModelR",
     "Reserved-Repository-Count: 1",
-    "Overall-Result: NAME_AVAILABLE_WITH_AUTHORIZED_RESERVATION"
+    "Overall-Result: NAME_AVAILABLE_WITH_VERIFIED_PATCH_REGISTRATION"
   ) %in% report))
   expect_true(tool$name_check_verify_report(
     file.path(root, "docs", "release", "NAME-CHECK.md"),
-    require_review = FALSE, authorized_repository = "DavidZenz/GEModelR"
+    require_review = FALSE, authorized_repository = "DavidZenz/GEModelR",
+    patch_version = version
   ))
   expect_true(tool$name_check_verify_report(
     file.path(root, "docs", "release", "NAME-CHECK.md"),
-    require_review = TRUE, authorized_repository = "DavidZenz/GEModelR"
+    require_review = TRUE, authorized_repository = "DavidZenz/GEModelR",
+    patch_version = version
   ))
 })
 

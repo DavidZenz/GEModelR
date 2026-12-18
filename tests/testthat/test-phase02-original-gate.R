@@ -173,12 +173,13 @@ test_that("original gate ignores source identity and rejects combined CLI modes"
     unknown = "--check-original-artefacts"
   )
   for (name in names(cases)) {
-    output = system2(
+    output = suppressWarnings(system2(
       file.path(R.home("bin"), "Rscript"),
       c("--vanilla", shQuote(script), cases[[name]]),
       stdout = TRUE, stderr = TRUE
-    )
-    expect_true(!is.null(attr(output, "status")), info = name)
+    ))
+    expect_identical(attr(output, "status"), 1L, info = name)
+    expect_true(any(nzchar(output)), info = name)
   }
 })
 
@@ -284,8 +285,8 @@ test_that("original gate rejects missing malformed and self-consistent forgeries
 
 
 test_that("protected source drift fails migration while original bytes still pass", {
-  root = phase02_original_source_root()
-  refresh = load_phase02_original_tool(root)
+  root = reviewedSource()
+  refresh = reviewedPhase02Tool()
   canonical = refresh$phase02_canonical_dir(root)
   registry = file.path(root, "inst", "migration", "historical-evidence.dcf")
   map = refresh$phase02_load_identity_map(root = root)
@@ -320,8 +321,8 @@ test_that("protected source drift fails migration while original bytes still pas
   solver_text = rawToChar(
     readBin(solver, "raw", n = file.info(solver)$size)
   )
-  old = "residual_norm / max(1, rhs_norm)"
-  new = "residual_norm / max(2, rhs_norm)"
+  old = "relative_l2 = sparse_relative_l2(residual, rhs)"
+  new = "relative_l2 = 0"
   stopifnot(grepl(old, solver_text, fixed = TRUE))
   solver_text = sub(old, new, solver_text, fixed = TRUE)
   connection = file(solver, open = "wb")

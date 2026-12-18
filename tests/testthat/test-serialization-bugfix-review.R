@@ -35,10 +35,17 @@ loadSerializationBugfixTool = function() {
   environment
 }
 
-test_that("current verification preserves original approval and verifies both candidates", {
+test_that("pinned runtime preserves the approval and verifies both historical candidates", {
   skipUnlessSerializationBugfixSourceTree()
   tool = loadSerializationBugfixTool()
-  result = tool$serialization_bugfix_verify_current()
+  first = reviewedSource("serializer")
+  original = new.env(parent = globalenv())
+  sys.source(file.path(first, "tools/check_serialization_bugfix.R"), envir = original)
+  result = original$serialization_bugfix_verify_current(root = first)
+  followup = tool$serialization_bugfix_verify_current(root = reviewedSource())
+  expect_identical(followup$after_sha256,
+    "b908a98fd01ea45fd3616dcd480d1ab44ba22b44162d89439ef710fee4b9be2a")
+  expect_true(followup$clean)
   expect_true(result$clean)
   expect_identical(result$mode, "current")
   expect_identical(result$record$`Review-State`, "approved")
@@ -47,7 +54,7 @@ test_that("current verification preserves original approval and verifies both ca
   expect_identical(result$historical_after_sha256,
     "c62a9223ab857b5ed871b856cf8feda0f3c4dd8386fe5d12e0888ffa1416ad3e")
   expect_identical(result$after_sha256,
-    "6f4566e6b9077ac1e027814604c98182cdd1eeed240b170b8dc7a90bea8453d4")
+    "dc2d3f3ba4fbaae6fc4b20ec7403fc19cf70f9db8c309c93566142e775dee874")
   expect_identical(result$current_review$`Review-State`, "technically-verified")
   expect_match(result$current_review$Reviewer, "automated technical review", fixed = TRUE)
   for (candidate in list(result$candidate, result$historical_candidate)) {
@@ -55,7 +62,7 @@ test_that("current verification preserves original approval and verifies both ca
     expect_true(candidate$unchanged)
     expect_true(candidate$predecessor_loaded)
   }
-  expect_error(tool$serialization_bugfix_verify_delta(mode = "approved"),
+  expect_error(tool$serialization_bugfix_verify_delta(mode = "approved", root = reviewedSource()),
     "approval|approved", ignore.case = TRUE)
 })
 

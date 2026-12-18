@@ -11,7 +11,8 @@ runSourceToolTests = function(args = commandArgs(trailingOnly = TRUE)) {
   root = normalizePath(args[[1L]], winslash = "/", mustWork = TRUE)
   lib = normalizePath(args[[2L]], winslash = "/", mustWork = TRUE)
   groups = if (public) c("public-license-evidence", "public-build-contract", "name-availability") else
-    c("baseline-artifacts", "gtap12a-reference-preflight", "name-identity-records")
+    c("baseline-artifacts", "gtap12a-reference-preflight", "name-identity-records",
+      "provenance-inventory")
   groups = c(groups, "source-tool-mode")
   files = paste0("test-", groups, ".R")
   required = c("DESCRIPTION", "R/GEModel.R", "src/RcppExports.cpp",
@@ -35,7 +36,10 @@ runSourceToolTests = function(args = commandArgs(trailingOnly = TRUE)) {
     "benchmarks/preflight_gtap12a_reference.R",
     "tests/testthat/helper-baseline-artifacts.R",
     "tests/testthat/helper-gtap12a-reference-preflight.R",
-    "tools/check_serialization_bugfix.R")
+    "tools/check_serialization_bugfix.R", "tools/provenance_inventory.R",
+    "tools/release/propose-provenance.R", "tools/source_review.R",
+    "tools/check_identity_migration.R", "tools/check_workflow_identity_policy.R",
+    "docs/release/IDENTITY-CHANGES.csv")
   missing = required[!file.exists(file.path(root, required))]
   if (length(missing)) {
     stop(paste("Incomplete source-tool checkout:", paste(missing, collapse = ", ")),

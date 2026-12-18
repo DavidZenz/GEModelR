@@ -137,7 +137,9 @@ sparse_dense_factor = function(block, order = 3L, name = "block") {
       stop(sprintf("Dense QR factorization failed for %s: %s",
                    name, conditionMessage(factor)), call. = FALSE)
     }
-    if (factor[["rank"]] < min(dim(block))) {
+    # LAPACK's pivoted QR reports full rank even for dependent columns.
+    singular = svd(as.matrix(block), nu = 0L, nv = 0L)$d
+    if (max(singular) == 0 || min(singular) / max(singular) < 1e-12) {
       stop(sprintf("Dense QR factorization found a rank-deficient %s", name),
            call. = FALSE)
     }
@@ -145,7 +147,7 @@ sparse_dense_factor = function(block, order = 3L, name = "block") {
                      class = "GEModelR_dense_qr_factor"))
   }
   factor = tryCatch(
-    Matrix::lu(block, order = order),
+    .checked_block_lu(methods::as(block, "CsparseMatrix"), order),
     error = function(error) error
   )
   if (inherits(factor, "error")) {
@@ -204,9 +206,9 @@ sparse_exact_schur_validate_partition = function(A, row_group, column_group,
     stop("Exact Schur partition must contain non-empty square groups",
          call. = FALSE)
   }
-  validation_chunk_size = suppressWarnings(as.integer(getOption(
+  validation_chunk_size = .sparse_integer_control(getOption(
     "GEModelR.sparse.schur_validation_chunk_size", 4096L
-  ))[1L])
+  ))
   if (is.na(validation_chunk_size) || validation_chunk_size < 1L) {
     stop("GEModelR.sparse.schur_validation_chunk_size must be positive",
          call. = FALSE)
@@ -261,9 +263,9 @@ sparse_exact_schur_build = function(
            call. = FALSE)
     }
   }
-  lu_order = suppressWarnings(as.integer(lu_order)[1L])
-  region_batch_size = suppressWarnings(as.integer(region_batch_size)[1L])
-  panel_size = suppressWarnings(as.integer(panel_size)[1L])
+  lu_order = .sparse_integer_control(lu_order)
+  region_batch_size = .sparse_integer_control(region_batch_size)
+  panel_size = .sparse_integer_control(panel_size)
   if (is.na(lu_order) || lu_order < 0L || lu_order > 3L ||
       is.na(region_batch_size) || region_batch_size < 1L ||
       is.na(panel_size) || panel_size < 1L) {
@@ -312,7 +314,7 @@ sparse_exact_schur_build = function(
   for (id in seq_len(local_count)) {
     block = scaled[local_rows[[id]], local_columns[[id]], drop = FALSE]
     local_factors[[id]] = tryCatch(
-      Matrix::lu(Matrix::drop0(block), order = lu_order),
+      .checked_block_lu(block, lu_order),
       error = function(error) error
     )
     if (inherits(local_factors[[id]], "error")) {
@@ -417,26 +419,31 @@ sparse_exact_schur_build = function(
             correction = as.matrix(left[[local_id]][rows, , drop = FALSE] %*%
                                    solution_panel[, hits, drop = FALSE])
             batch_blocks[[batch_position]][, target_columns] =
-              batch_blocks[[batch_position]][, target_columns] - correction
+              batch_blocks[[batch_position]][, target_columns, drop = FALSE] - correction
             correction = as.matrix(left[[local_id]][global_position, , drop = FALSE] %*%
                                    solution_panel[, hits, drop = FALSE])
             batch_global_region[[batch_position]][, target_columns] =
-              batch_global_region[[batch_position]][, target_columns] - correction
+              batch_global_region[[batch_position]][, target_columns, drop = FALSE] - correction
           }
           if (length(global_hits)) {
             correction = as.matrix(left[[local_id]][rows, , drop = FALSE] %*%
                                    solution_panel[, global_hits, drop = FALSE])
-            batch_region_global[[batch_position]] =
-              batch_region_global[[batch_position]] - correction
+            # A global block can straddle two panels, even when it is
+            # narrower than panel_size. Update just this panel's columns.
+            target_columns = panel_local[global_hits]
+            batch_region_global[[batch_position]][, target_columns] =
+              batch_region_global[[batch_position]][, target_columns, drop = FALSE] -
+                correction
           }
         }
-        global_hits = which(panel_groups == global_group)
         if (length(global_hits) && batch_start == 1L) {
           correction = as.matrix(
             left[[local_id]][global_position, , drop = FALSE] %*%
               solution_panel[, global_hits, drop = FALSE]
           )
-          global_global = global_global - correction
+          target_columns = panel_local[global_hits]
+          global_global[, target_columns] =
+            global_global[, target_columns, drop = FALSE] - correction
         }
       }
     }
@@ -659,13 +666,11 @@ sparse_exact_schur_solve = function(
     global_group = local_count + region_count, lu_order = 3L,
     region_batch_size = 8L, panel_size = 64L, restart = 80L,
     max_iterations = 500L, tolerance = 2e-7,
-    true_residual_frequency = 1L) {
+    true_residual_frequency = 1L, iteration_tolerance = tolerance) {
   .identity_guard_old_options(
     "tabloToR.sparse.schur_refinement_iterations"
   )
-  refinement_limit = suppressWarnings(as.integer(
-    getOption("GEModelR.sparse.schur_refinement_iterations", 3L)
-  )[1L])
+  refinement_limit = .sparse_integer_control(getOption("GEModelR.sparse.schur_refinement_iterations", 3L))
   if (is.na(refinement_limit) || refinement_limit < 0L) {
     stop("GEModelR.sparse.schur_refinement_iterations must be non-negative",
          call. = FALSE)
@@ -679,9 +684,12 @@ sparse_exact_schur_solve = function(
     rhs = rhs, lu_order = lu_order, region_batch_size = region_batch_size,
     panel_size = panel_size
   )
+  # A scaled Schur residual can hide substantial errors in large flows.
+  # Aim for a more accurate iterate without changing the acceptance test
+  # on the reconstructed, unscaled system.
   reduced = sparse_schur_fgmres(
     system, system$reduced_rhs, restart = restart,
-    max_iterations = max_iterations, tolerance = tolerance,
+    max_iterations = max_iterations, tolerance = iteration_tolerance,
     preconditioner = function(value, iteration) {
       sparse_exact_schur_apply_preconditioner(system, value)
     }, true_residual_frequency = true_residual_frequency
@@ -724,9 +732,12 @@ sparse_exact_schur_solve = function(
     }
   }
   diagnostics = system[["diagnostics"]]
+  diagnostics$iteration_tolerance = iteration_tolerance
   diagnostics$reduced_converged = reduced$converged
   diagnostics$reduced_iterations = reduced$iterations
-  diagnostics$reduced_residual_history = reduced$residual_history
+  # Checkpoints allow named vectors and lists. Preserve all history
+  # columns and types without retaining the solver's data.frame class.
+  diagnostics$reduced_residual_history = as.list(reduced$residual_history)
   diagnostics$true_residual = residual_absolute
   diagnostics$true_relative_residual = residual_relative
   diagnostics[["refinement_iterations"]] = refinement_iterations

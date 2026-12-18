@@ -936,7 +936,7 @@ sparse_build_index = function(spec, data) {
   sparse_rebuild_columns(index, character())
 }
 
-sparse_rebuild_columns = function(index, closure_names) {
+sparse_rebuild_columns = function(index, closure_names, swaps = list()) {
   closure_names = tolower(unique(as.character(closure_names)))
   unknown = setdiff(closure_names, names(index$variable_by_name))
   if (length(unknown)) {
@@ -947,6 +947,7 @@ sparse_rebuild_columns = function(index, closure_names) {
   endo_start = 1L
   for (id in seq_along(index$variables)) {
     variable = index$variables[[id]]
+    variable$exceptions = variable$replacement = NULL
     variable$exogenous = variable$name %in% closure_names
     if (variable$exogenous) {
       variable$endo_start = NA_integer_
@@ -961,7 +962,7 @@ sparse_rebuild_columns = function(index, closure_names) {
   index$pattern_cache = NULL
   index$column_order = NULL
   index$row_layout_ready = FALSE
-  index
+  .closure_compile(index, swaps)
 }
 
 sparse_parse_label = function(label, include_positions = FALSE) {
@@ -1066,14 +1067,15 @@ sparse_ref_global_position = function(ref, bindings, index) {
   as.integer(variable$global_start + local - 1L)
 }
 
-sparse_implicit_exogenous_zero = function(value, name, index) {
+sparse_implicit_exogenous_zero = function(value, name, index, local = NULL) {
   variable_id = index$variable_by_name[[tolower(name)]]
-  if (is.null(variable_id) ||
-      !isTRUE(index$variables[[variable_id]]$exogenous) ||
-      !anyNA(value)) {
-    return(value)
-  }
-  value[is.na(value)] = 0
+  if (is.null(variable_id) || !anyNA(value)) return(value)
+  variable = index$variables[[variable_id]]
+  if (length(variable$exceptions)) {
+    if (is.null(local)) local = seq_along(value)
+    zero = .closure_is_exogenous(variable, variable$global_start + local - 1L)
+    value[is.na(value) & zero] = 0
+  } else if (isTRUE(variable$exogenous)) value[is.na(value)] = 0
   value
 }
 
@@ -1174,7 +1176,7 @@ sparse_eval_expr = function(expr, state, bindings, index) {
     }
     linear = sparse_data_linear_index(ref, state, bindings, index)
     return(sparse_implicit_exogenous_zero(
-      as.numeric(array[[linear]]), ref$name, index
+      as.numeric(array[[linear]]), ref$name, index, linear
     ))
   }
 
@@ -1413,6 +1415,7 @@ sparse_pattern_key = function(index) {
     vapply(index$sets, function(set) paste(set$values, collapse = "\u001f"),
            character(1)),
     paste(index$closure_names, collapse = ","),
+    paste(c(index$swaps$incoming, index$swaps$outgoing), collapse = ","),
     paste(index$equation_count, index$endogenous_count, sep = ":"),
     sep = "|"
   )

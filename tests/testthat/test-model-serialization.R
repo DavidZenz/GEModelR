@@ -1,3 +1,31 @@
+test_that("both FGMRES backends retain checkpointable detailed histories", {
+  partition = function(index, state) list(stages = list(NULL),
+    external = sparse_external_block_partition(index, state))
+  withr::local_options(list(GEModelR.sparse.schur_cpp_threads = 1L))
+  file = withr::local_tempfile(fileext = ".rds")
+  for (backend in c("StructuredSchurFGMRES", "StructuredSchurFGMRESCpp")) {
+    model = make_cpp_structured_model()
+    with_mocked_bindings(
+      model$solveModel(iter = 1L, steps = 1L, engine = "sparse", postsim = FALSE,
+        diagnostics = TRUE, output = "compact", backend = backend),
+      sparse_gtap_elimination_partition = partition, .package = "GEModelR")
+    details = model$lastDiagnostics$solver_diagnostics$reduced_diagnostics
+    expect_identical(anyDuplicated(names(details)), 0L)
+    history = details$reduced_residual_history
+    expect_named(history, c("iteration", "estimated_relative",
+                            "true_absolute", "true_relative", "restart"))
+    expect_false(is.object(history))
+    expect_equal(nrow(as.data.frame(history)), details$reduced_iterations + 1L)
+    model$saveState(file)
+    restored = GEModel$new()
+    restored$loadState(file)
+    expect_identical(restored$lastDiagnostics, model$lastDiagnostics)
+    expect_identical(restored$solution, model$solution)
+  }
+  expect_error(.serialization_validate_portable(data.frame(x = 1)), "non-portable")
+  expect_error(.serialization_validate_portable(list(x = 1, x = 1)), "duplicate")
+})
+
 test_that("saveState writes exact current GEModelR package lineage", {
   registry = .serialization_package_lineage_registry()
   expect_identical(nrow(registry), 1L)
@@ -20,34 +48,45 @@ test_that("saveState writes exact current GEModelR package lineage", {
     payload$package_lineage,
     list(
       name = "GEModelR",
-      version = as.character(packageVersion("GEModelR")),
+      version = "0.2.0",
       source_fingerprint = unname(registry$`Source-Fingerprint`)
     )
   )
 })
 
-test_that("0.1.0 GEModelR checkpoints restore and re-save with the patch release lineage", {
-  model = make_three_region_model("sparse")
-  set_three_region_shocks(model, "preferred", c(1, 2, -1))
-  solve_three_region_once(model)
+test_that("published schema-1 versions restore and upgrade without relaxing lineage", {
   saved = withr::local_tempfile()
   upgraded = withr::local_tempfile()
-  model$saveState(saved)
-  payload = readRDS(saved)
-  expect_identical(payload$package_lineage$version, "0.1.1")
-  payload$package_lineage$version = "0.1.0"
-  saveRDS(payload, saved, version = 3L)
+  for (engine in c("sparse", "legacy")) {
+    model = make_three_region_model(engine)
+    set_three_region_shocks(model, "preferred", c(1, 2, -1))
+    solve_three_region_once(model, engine)
+    model$saveState(saved)
+    original = readRDS(saved)
+    expect_identical(original$schema_version, 1L)
+    for (version in c("0.1.0", "0.1.1")) {
+      payload = original
+      payload$package_lineage$version = version
+      saveRDS(payload, saved, version = 3L)
+      restored = GEModel$new()
+      restored$loadState(saved)
+      expect_identical(restored$solution, model$solution)
+      restored$saveState(upgraded)
+      expect_identical(readRDS(upgraded)$package_lineage, original$package_lineage)
 
-  restored = GEModel$new()
-  restored$loadState(saved)
-  expect_identical(restored$solution, model$solution)
-  restored$saveState(upgraded)
-  expect_identical(readRDS(upgraded)$package_lineage$version, "0.1.1")
-
-  payload$package_lineage$source_fingerprint = paste(rep("0", 32L), collapse = "")
-  saveRDS(payload, saved, version = 3L)
-  expect_error(restored$loadState(saved), "package lineage is not allowlisted")
-  expect_identical(restored$solution, model$solution)
+      invalid = payload
+      invalid$package_lineage$source_fingerprint = strrep("0", 32L)
+      saveRDS(invalid, saved, version = 3L)
+      expect_error(restored$loadState(saved), "package lineage is not allowlisted")
+      expect_identical(restored$solution, model$solution)
+      invalid = payload
+      invalid$schema_version = 2L
+      invalid$swaps = list(endo = 'tax["south"]', exo = 'q["south"]')
+      saveRDS(invalid, saved, version = 3L)
+      expect_error(restored$loadState(saved), "package lineage does not support schema 2")
+      expect_identical(restored$solution, model$solution)
+    }
+  }
 })
 
 test_that("legacy data can be checkpointed before shocks are supplied", {
@@ -240,6 +279,7 @@ test_that("migration source gate narrows only reviewed serialization source", {
   testthat::skip_if_not(file.exists(tool_path), "source-tree gate unavailable")
   tool = new.env(parent = globalenv())
   sys.source(tool_path, envir = tool)
+  root = reviewedSource()
   map = tool$phase02_load_identity_map(root = root)
   protected = tool$phase02_protected_numerical_source_files()
   expect_identical(

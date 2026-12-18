@@ -18,7 +18,9 @@ workflow_identity_script_path = local({
   file_argument = grep("^--file=", commandArgs(FALSE), value = TRUE)
   if (length(source_files)) {
     normalizePath(tail(source_files, 1L), mustWork = TRUE)
-  } else if (length(file_argument)) {
+  } else if (length(file_argument) && identical(
+      basename(sub("^--file=", "", file_argument[[1L]])),
+      "check_workflow_identity_policy.R")) {
     normalizePath(sub("^--file=", "", file_argument[[1L]]), mustWork = TRUE)
   } else {
     NA_character_

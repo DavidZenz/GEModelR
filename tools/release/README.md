@@ -3,7 +3,7 @@
 Run from the development Git checkout, choosing one committed revision:
 
 ```sh
-rtk node tools/release/prepare-release.cjs prepare --source-ref HEAD --output /tmp/GEModelR-release-packet --tag v0.1.0
+rtk node tools/release/prepare-release.cjs prepare --source-ref HEAD --output /tmp/GEModelR-release-packet --tag v0.2.0
 rtk node tools/release/prepare-release.cjs verify --packet /tmp/GEModelR-release-packet
 ```
 
@@ -49,19 +49,24 @@ path in the selected commit. Private planning/release/provenance paths cannot
 be included, and package implementation plus notices cannot be silently dropped.
 
 ```sh
-rtk node tools/release/prepare-release.cjs stage-public-source --packet /tmp/GEModelR-release-packet
+rtk node tools/release/prepare-release.cjs stage-public-source --packet /tmp/GEModelR-release-packet \
+  --public-base /path/to/clean-public-checkout --public-parent FULL_VERIFIED_PUBLIC_MAIN_COMMIT
 rtk node tools/release/prepare-release.cjs qualify --packet /tmp/GEModelR-release-packet --library /existing/supported-library
 rtk node tools/release/prepare-release.cjs verify --packet /tmp/GEModelR-release-packet
 rtk node tools/release/prepare-release.cjs verify --packet /tmp/GEModelR-release-packet --for-publication
 ```
 
-Staging constructs a separate local repository with one deterministic root commit,
-no configured remote, and exactly the selected committed blobs/modes. It preserves
-both development and public commit/tree identities. The development repository's
-history, refs, index and dirty files are untouched. The local public repository is
-private review material, not automatically a publishable artifact or a mirror.
-Only `main` and an optional matching intended tag are accepted; conflicting or
-additional refs are rejected. No tag is created by these commands.
+For a repeat release, pass both the clean public checkout on `main` and its
+independently verified full tip hash. Staging requires the published release
+tags and a newer version. It imports the public parent and tags into an
+isolated local repository without a remote. The new commit has exactly that
+parent and the selected files and modes. The private inventory binds the
+parent and tag objects. Verify checks them again and rejects unrelated refs.
+Neither checkout is changed. No tag is created.
+
+Omitting both options is reserved for the first publication of an empty
+repository. That mode produces a single root and cannot update GEModelR's
+existing history.
 
 Qualification first probes the already-installed Matrix floor without loading or
 installing a package. It retains one offline canonical release-guard result from
@@ -119,7 +124,7 @@ The standalone smoke is invoked in a fresh process with an already supported
 isolated package library:
 
 ```sh
-rtk proxy env GEModelR_TEST_LIBRARY=/tmp/release-library GEModelR_EXPECTED_VERSION=0.1.0 GEModelR_DISTRIBUTION_CHANNEL=local GEModelR_EXPECTED_SOURCE_COMMIT=FULL_COMMIT Rscript --vanilla /tmp/GEModelR-release-packet/public/run-installed-release-smoke.R
+rtk proxy env GEModelR_TEST_LIBRARY=/tmp/release-library GEModelR_EXPECTED_VERSION=0.2.0 GEModelR_DISTRIBUTION_CHANNEL=local GEModelR_EXPECTED_SOURCE_COMMIT=FULL_COMMIT Rscript --vanilla /tmp/GEModelR-release-packet/public/run-installed-release-smoke.R
 ```
 
 Use `local`, `github`, or `runiverse` as the channel. For GitHub, the caller must
@@ -150,10 +155,12 @@ rtk proxy Rscript --vanilla tools/ci/run-source-tool-tests.R /path/to/selected-s
 
 For a projected public repository, add `--public-source`. That mode requires a
 Git history without private planning/release/provenance paths and runs the public
-license, build-contract, and name-check groups. Development mode retains the two
-historical/preflight groups and the canonical private identity-record checks.
-Both modes additionally require the source-mode
-isolation regressions and use the same installed namespace.
+license, build-contract, and name-check groups. Development mode covers
+historical baselines, benchmark preflight, identity records and provenance
+inventory. The inventory tests need full development history and private
+review tools. They stay in the source checkout and are excluded from the
+package archive. Both modes also run the source-mode isolation regressions
+against the installed namespace.
 
 Use the same supported dependency library as qualification (via `R_LIBS` when
 needed). This runner requires all selected groups to execute with zero skips,
@@ -167,28 +174,179 @@ executables, and Markdown checks need Pandoc on `PATH`.
 ## Development and publication history
 
 Keep the current development checkout's `origin` and full history unchanged.
-The canonical `git@github.com:DavidZenz/GEModelR.git` repository is a separate
-publication destination; the maintainer has created it as an empty public repo.
-Its initial public branch is intended to be `main`.
-
-For the first publication, `prepare` freezes one development commit and
-`stage-public-source` writes only its explicit public allowlist into a new local
-repository. That repository has one root commit, no development-history parents,
-and no remote. Its public tree, source files and separate development/public
-identities are verified before any publication decision. Do not push development
-`master`, mirror development refs, copy `.git`, or merge development history into
-the publication repository. The CLI commands above never push or deploy.
-
-Later releases should append commits to the existing public release history from
-a clean public checkout, applying only the new reviewed snapshot. Use normal
-fast-forward updates and retain prior public tags; do not force-push another
-orphan root. The current staging CLI prepares an initial root, so repeat-release
-parenting must be handled explicitly before a later publication, rather than
-assuming that a newly staged root can fast-forward the existing public branch.
-
-The maintainer's creation of the empty target establishes its location, not
-approval of any particular source snapshot, archive, tag, or hosted deployment.
+The canonical `git@github.com:DavidZenz/GEModelR.git` repository has
+its own public history on `main`. Check the remote tip and release tags again
+before any separately authorized fast-forward update. If they move, repeat
+the rehearsal with a fresh checkout. Never merge development history or
+force-push a replacement root. The registry file in the packet is a proposed
+tag pin. The live registry currently builds `main`, so updating public `main`
+can trigger distribution even before creating a tag.
 
 The local qualification runner permits thirty minutes for the complete archive
 check and five minutes for each other command. A timeout remains a real command
 failure with its raw evidence retained.
+
+## Check the registered package name
+
+The published v3 evidence format uses `--patch-version`. For 0.2.0 the
+permitted previous registration is exactly 0.1.1. The checks still require
+the canonical repository, a single matching search result, the same owner
+and the R-universe build at the current public `main` commit.
+
+```sh
+rtk Rscript --vanilla tools/check_name_availability.R --name GEModelR --check-kind release --authorized-repository DavidZenz/GEModelR --patch-version 0.2.0 --output /tmp/GEModelR-0.2.0-name-review.md
+```
+
+Keep the generated report private pending review. A successful lookup does
+not supply the reviewer, approval date or authority to publish.
+
+## Provenance proposal
+
+Run the development-only generator from the repository root with full history
+and clean runtime sources, approved ledger, key list and attribution records.
+Choose a new private directory outside the checkout. The command creates it.
+
+```sh
+rtk Rscript --vanilla tools/release/propose-provenance.R --propose /tmp/GEModelR-proposal
+rtk Rscript --vanilla tools/release/propose-provenance.R --verify /tmp/GEModelR-proposal
+```
+
+Verification recomputes the tables, checks each file and rejects extra files.
+Keep decisions in a separate working copy. Review the following files together.
+
+- `REVISIONS.csv` identifies the independently selected ledger base from
+  `docs/provenance/REVIEW-BASE.dcf` and the last commit touching the runtime.
+  `SOURCE-MANIFEST.csv` binds the working files, including tools and the
+  historical ledger. Regenerate it after accepting any changes.
+- `INVENTORY.csv` contains extracted lines, expression hashes and Git traces.
+  The generator and validator examine committed definitions in chronological
+  topological order. Added keys use the first appearance since the pinned
+  ledger revision. Retained keys use the first occurrence through that revision.
+  `KEY-LINEAGE.csv` preserves prior commits and evidence when a trace changes.
+  The original pinned ledger can still be checked in its historical form.
+  A revised ledger must identify the first occurrence of every key.
+- `EXPECTED-KEYS.csv` and `PROVENANCE.csv` are proposals. Changed definitions
+  lose the prior reviewer and date. Their earlier credit remains subject to
+  confirmation. Unknown origins and incomplete terms block validation.
+- `FILE-CHANGES.csv` compares raw runtime file hashes against the Git tree
+  at the review base. `OUTSIDE-SYMBOLS.csv` lists changed lines outside
+  indexed definitions with their prior or current coordinates. The generator
+  requests a zero-context Myers text diff with the indent heuristic and no
+  inter-hunk context. It rejects binary inputs and missing or inconsistent
+  hunks for changed nonempty files. Check the full diff even when the symbol
+  queue is empty.
+- `TRANSITION.csv` includes removed keys and metadata-only revisions.
+  `HISTORY-APPEND.csv` is a pending worksheet in the history schema.
+  `LOCATIONS.csv` maps unchanged entries to current lines.
+  `CITATIONS.csv` covers the role evidence in the attribution record.
+
+Inspect the full file diffs alongside the symbol changes. Confirm new origins,
+role evidence, terms, expression changes and removals. After review, append
+the accepted transition to the inventory history and reconcile the independent
+keys, ledger and both checksums in the attribution record. Keep the original
+records in history. Generate a fresh source manifest from the reviewed inputs.
+The proposal command never writes approvals or replaces canonical files.
+
+The history checker reads the prior ledger and exact history bytes at the
+pinned Git revision. Preserve those bytes. Append one accepted row per key
+in the final transition. Match each active row to the final attribution,
+hashes, source lines, status, reviewer and date. Use `metadata-changed` even
+when only generator evidence or a classification changes. A removal keeps
+the old evidence and hash, uses `retired` status, leaves the current lines
+and accepted hash empty and requires a separate reviewer and date. Keep the
+base fixed throughout review. Advance it only after the accepted ledger and
+history have been committed and the next review starts.
+
+Each new history row carries two SHA-256 digests in its evidence field.
+They cover all named ledger fields, including notes, origins and language.
+The missing side of an addition or retirement is marked `-`. The encoding
+uses the prefix `GEModelR-provenance-record-v1` and each field name and
+value in schema order, each prefixed by its decimal UTF-8 byte length and
+a colon. The checker uses openssl or digest. Earlier history stays byte exact.
+
+Regenerate the pending rows whenever the proposed ledger changes. For
+example, run the following in the development root with the approved ledger
+still at the pinned base. Use a private copy of the proposed ledger with
+the review fields completed for each active entry.
+
+```r
+source("tools/provenance_inventory.R")
+prior = provenance_read_csv("docs/provenance/PROVENANCE.csv", provenance_columns)
+candidate = provenance_read_csv("/tmp/GEModelR-reviewed.csv", provenance_columns)
+inventory = provenance_collect_sources(".", include_git = TRUE)
+provenance_validate_inventory(candidate, inventory[c("path", "symbol")], inventory)
+rows = provenance_history_rows(prior, candidate, inventory)
+write.csv(rows, "/tmp/GEModelR-pending-history.csv", row.names = FALSE)
+```
+
+Review the regenerated rows before assigning dispositions. Supply a reviewer
+and date for each retirement. Required fields reject placeholders including
+`NA`, `<NA>` and `N/A` regardless of case or surrounding whitespace. This
+also applies to reviewers for source and serialization approvals.
+
+The addition recommendations are private, scoped to a key, introduction
+commit and expression hash. Unmatched additions remain unclassified.
+See the [source review notes](../../docs/provenance/RECONCILIATION.md).
+
+## Review changed source privately
+
+Use a clean development checkout with full history. The tests replay the
+native, ledger, serializer and migration claims on the specific commits
+listed in `tests/testthat/helper-baseline-artifacts.R`. Missing development
+history prevents that replay. The original fingerprints, fixture checks
+and approval of the original serializer remain specific to those bytes.
+
+```sh
+rtk Rscript --vanilla tools/source_review.R --propose /tmp/private-review/SOURCE-MANIFEST.csv
+rtk Rscript --vanilla tools/provenance_inventory.R --check
+rtk Rscript --vanilla tools/source_review.R --verify
+rtk Rscript --vanilla tools/check_release_gates.R --offline
+```
+
+Choose a new file in an existing private directory outside the checkout.
+The proposal lists paths and SHA-256 hashes of the current code, native
+sources, compatibility fixtures, selected checks and provenance records.
+It leaves the historical normalization and hashes intact. Recreate it after
+any change to those inputs, including a reviewed ledger update. The standalone
+inventory check requires a matching `docs/release/SOURCE-MANIFEST.csv` after
+the symbol and review-field checks pass. It reports byte comparison and
+history separately and requires both independent review records below.
+The source verifier additionally runs the identity and serializer checks.
+
+The tracked-source identity check compares against the historical occurrence
+inventory plus `docs/release/IDENTITY-CHANGES.csv`. The comparison covers
+line moves, README link edits, a removed temporary-file prefix in the
+serializer and the replacement of two inherited parser helpers by one
+scanner. The ledger retains their common upstream origin. The identity
+check pins both input digests. It rejects new
+keys, category changes, increases in occurrence counts and edits to immutable
+evidence. When the private source manifest is tracked, the current check also
+requires exactly one reference to the predecessor fixture. Its CSV row must
+match the reviewed schema, filename and SHA-256 digest. The original migration
+check continues to use its original inventory.
+
+To inspect future drift, run `tools/seal_phase03_identity.R --propose-exact-rows`
+with `--output` pointing to a new private CSV outside the checkout. Compare each
+row to the original inventory and inspect the corresponding source lines.
+Keep the historical records intact. Recheck both digests and regenerate the
+source manifest after a technical comparison changes. This check grants no
+source, serialization or release approval.
+
+Review the provenance keys and expressions, identity occurrences, serializer
+delta and predecessor behavior before recording a decision. The verifier
+expects the reviewed CSV under `docs/release/` and two independent single-row
+DCF records in that directory. Use the fields `Schema`, `SHA256`, `Reviewer`,
+`Date` (YYYY-MM-DD) and `State` (pending or approved) in that order.
+
+| Private record | Schema | SHA-256 of |
+| --- | --- | --- |
+| SOURCE-REVIEW.dcf | gemodelr-source-review-v2 | SOURCE-MANIFEST.csv |
+| SERIALIZATION-REVIEW.dcf | gemodelr-serialization-review-v2 | R/modelSerialization.R |
+
+Keep review evidence private. Classify these files as excluded in the
+public-source policy before recording a final manifest. The verifier
+checks the records and runs identity, serializer and original-artifact
+checks. A reviewer must independently attest to the decision. Missing
+records leave verification pending. The offline gate checks provenance,
+rights and name evidence first, so an earlier failure can mask pending
+source review. Publication always requires separate authorization.

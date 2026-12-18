@@ -3,9 +3,12 @@
 Current package identity: `GEModelR`
 
 This manifest records the documentation and compatibility boundary established
-by the immediate identity replacement. The namespace remains broad with 171
-alphabetic exports. `GEModel` remains the supported entry point, and all 11
-recorded method names and signatures in `GEModel-contract.csv` remain unchanged.
+by the immediate identity replacement. The 171 export rows in
+`GEModel-contract.csv` record the earlier namespace for migration checks.
+The current package exports only `GEModel`. The 11 original methods retain
+their positional arguments. `estimateMemory()` also accepts an optional
+`backend` argument. The two additions are `swapClosure()` for individual
+coordinates and `gtap()` for the optional scenario helpers.
 
 The predecessor occurrences retained by this plan are inputs to the exact
 occurrence-level audit in Plan 03-10. Counts are fixed after the owned files are

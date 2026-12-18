@@ -257,7 +257,7 @@ identity_expected_registry_metadata = function() {
     Region = c(
       rep("whole-file", 5L),
       rep("identity-normalized-whole-file", 4L),
-      "lines-613-613"
+      "lines-615-615"
     ),
     `Identity-Mode` = c(rep("raw", 5L), rep("exact-map-v1", 4L), "raw"),
     stringsAsFactors = FALSE,
@@ -838,7 +838,8 @@ identity_occurrence_category = function(
     "tests/testthat/test-serialization-leaf-types.R",
     "tools/check_predecessor_bridge.R",
     "tools/check_serialization_bugfix.R",
-    "docs/release/public-source.json"
+    "docs/release/public-source.json",
+    "docs/release/SOURCE-MANIFEST.csv"
   )) {
     return("reviewed-serialization-fingerprint")
   }
@@ -1133,6 +1134,69 @@ identity_validate_historical_allowlist = function(value, root, registry) {
   )
 }
 
+# Keep the migration scan at its original revision. The current source has
+# line moves, README edits, a retired temporary prefix and two inherited
+# parser helpers replaced by one scanner with the same upstream origin.
+# The separate source manifest covers this comparison and the scanner.
+identity_apply_current_changes = function(historical, changes) {
+  key = function(x) paste(x$path, x$category, sep = "\r")
+  fields = c("path", "category", "prior_count", "prior_digest",
+             "current_count", "current_digest")
+  if (!identical(names(changes), fields) || !nrow(changes) || anyNA(changes) ||
+      anyDuplicated(key(changes))) identity_abort("IDENTITY_CHANGES_INVALID")
+  ids = match(key(changes), key(historical))
+  if (anyNA(ids) || any(changes$category == "immutable-historical-evidence") ||
+      !identical(historical$expected_count[ids], changes$prior_count) ||
+      !identical(historical$literal_or_line_digest[ids], changes$prior_digest) ||
+      any(changes$current_digest == changes$prior_digest) ||
+      any(!grepl("^[0-9a-f]{64}$", changes$current_digest)) ||
+      any(!grepl("^[1-9][0-9]*$", changes$current_count)) ||
+      any(as.numeric(changes$current_count) > as.numeric(changes$prior_count))) {
+    identity_abort("IDENTITY_CHANGES_MISMATCH")
+  }
+  historical$expected_count[ids] = changes$current_count
+  historical$literal_or_line_digest[ids] = changes$current_digest
+  historical
+}
+
+identity_current_allowlist = function(root, historical) {
+  path = file.path(root, "docs/release/IDENTITY-CHANGES.csv")
+  # Historical checkouts without a comparison still require an exact match.
+  if (!file.exists(path)) return(historical)
+  if (nzchar(Sys.readlink(path)) ||
+      !identical(identity_hash_file(identity_historical_allowlist_path(root)),
+                 "48525c0d70630ba2011220db967bb19e674f1e80973bc06b9cab0e79e4370333") ||
+      !identical(identity_hash_file(path),
+                 "9aad5cecdc097bd7be27de1488fb7d42d098c6b68bb6e956555a589d5f22daed")) {
+    identity_abort("IDENTITY_CHANGES_DIGEST")
+  }
+  changes = read.csv(path, colClasses = "character", check.names = FALSE,
+                     stringsAsFactors = FALSE, na.strings = NULL)
+  identity_apply_current_changes(historical, changes)
+}
+
+# The private inventory repeats the sealed predecessor fixture's filename.
+# Require its exact CSV row once. Its position follows the sorted source list.
+identity_manifest_reference = function(lines) {
+  expected = paste0(
+    '"gemodelr-source-v2","tests/testthat/fixtures/serialization/',
+    identity_old_token(), '-schema1-lineage.rds",',
+    '"578f4b1a90e21097e401c22f20d0ef118ab71ce27b5301c0fd90aa776174274b"'
+  )
+  hit = which(vapply(lines, function(line) length(identity_match_positions(line)) > 0L,
+                     logical(1), USE.NAMES = FALSE))
+  if (!identical(lines[hit], expected)) identity_abort("IDENTITY_MANIFEST_REFERENCE")
+  category = "reviewed-serialization-fingerprint"
+  data.frame(
+    path = "docs/release/SOURCE-MANIFEST.csv", category = category,
+    expected_count = "1",
+    literal_or_line_digest = identity_hash_raw(
+      charToRaw(paste0("content:", hit, ":1:", expected, "\n"))),
+    file_digest = "", rationale = identity_category_rationale(category),
+    stringsAsFactors = FALSE
+  )
+}
+
 identity_check_occurrences = function(
     mode = "tracked-source", root = identity_repository_root(),
     allowlist_path = identity_historical_allowlist_path(root)) {
@@ -1146,6 +1210,17 @@ identity_check_occurrences = function(
     )
   }
   allowlist = identity_read_historical_allowlist(allowlist_path)
+  # Explicit paths (including the original migration seal) always stand alone.
+  if (missing(allowlist_path)) {
+    allowlist = identity_current_allowlist(root, allowlist)
+    manifest = "docs/release/SOURCE-MANIFEST.csv"
+    if (manifest %in% identity_git_tracked_paths(root)) {
+      lines = readLines(identity_resolve_path(root, manifest), encoding = "UTF-8")
+      allowlist = rbind(allowlist, identity_manifest_reference(lines))
+      allowlist = allowlist[order(allowlist$path, allowlist$category, method = "radix"), ]
+      rownames(allowlist) = NULL
+    }
+  }
   identity_validate_occurrence_allowlist(
     allowlist, root = root, mode = mode
   )

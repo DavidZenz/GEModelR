@@ -88,10 +88,9 @@ compatibilityMethodContract = function() {
     data.frame(
       name = method,
       signature = paste(names(method_formals), collapse = ","),
-      defaults = paste(
-        paste0(names(method_formals), "=", defaults),
-        collapse = ";"
-      ),
+      defaults = if (length(method_formals)) {
+        paste(paste0(names(method_formals), "=", defaults), collapse = ";")
+      } else "",
       stringsAsFactors = FALSE
     )
   })

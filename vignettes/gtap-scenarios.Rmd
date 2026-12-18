@@ -1,0 +1,101 @@
+---
+title: "Check GTAP accounts and simulate a tariff"
+author: "GEModelR maintainers"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{Check GTAP accounts and simulate a tariff}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+Use a local GTAP v7 TABLO file and a matching database. The example uses
+a small aggregation with commodities including `chm` and regions including
+`chn` and `pol`. Adjust these labels for your data. The example assumes
+`db` is a list of named header lists called `gtapsets`, `gtapdata` and
+`gtapparm`, in the form accepted by `loadData()`. Supply your own files.
+The package does not distribute GTAP data.
+
+## Start with the accounts
+
+```{r setup, eval=FALSE}
+model = GEModelR::GEModel$new()
+model$loadTablo(Sys.getenv("GEMODELR_GTAP_V7_TAB"))
+g = model$gtap()
+g$setStandardClosure()
+model$loadData(db, engine = "sparse")
+before = g$checkBalance()
+print(before)
+```
+
+The seven rows compare imports with use, domestic output with sales,
+activity revenue with costs, CIF value with FOB plus transport costs,
+margin supply with use, regional income with spending and saving, and
+world saving with net investment. Each row passes only if every cell
+satisfies the absolute plus relative tolerance. The reported coordinate
+has the largest excess over tolerance. The two maxima may describe
+different cells. Inspect failures and input rounding before interpreting
+a scenario. Linear residuals alone cannot establish accounting balance.
+
+The choice of these seven checks draws on the Polish Economic Institute's
+*GTAP in R: examples* (December 2026). GEModelR checks each transport
+margin separately so that a surplus in one commodity cannot hide a
+shortfall in another.
+
+## Change a tariff
+
+```{r tariff, eval=FALSE}
+shock = g$tariffShock("chm", "chn", "pol", percentagePoints = 5)
+plan = g$checkScenario(shock)
+if (!plan$passed) stop("Check the baseline, trade flows and active shocks")
+model$setShocks(shock)
+model$solveModel(engine = "sparse", iter = 1, steps = 1, diagnostics = TRUE)
+out = g$collectResults()
+out$qxs["chm", "chn", "pol"]
+out$ev["pol"]
+out$walraslack
+g$checkBalance()
+g$checkReplay(plan)$comparisons
+```
+
+Preflight combines equivalent coordinates. Removing a duty that is already
+zero can leave no active shock. Inspect `plan$activeCount` and the seven
+account checks before attributing any change to the policy.
+
+The initial tariff power is `VMSB / VCIF`. Raising a 25% tariff by five
+percentage points changes this power from 1.25 to 1.30 and gives a 4%
+`tms` shock. Removing that tariff gives a −20% shock. The functions return
+named vectors, so you can inspect them before applying them. A vector
+of origins or destinations selects all combinations. A zero-flow cell has
+no observed tariff power and must be excluded. A one-step solve illustrates
+the mechanism. Check convergence with additional steps for policy work.
+
+## Save updated inputs or run another scenario
+
+```{r database, eval=FALSE}
+updated = g$updatedDatabase()
+model$loadData(updated, engine = "sparse")
+model$setShocks(NULL)
+stopifnot(all(g$checkBalance()$passed))
+# Start an independent scenario from the original database.
+model$loadData(db, engine = "sparse")
+model$setShocks(g$removeTariff("chm", "chn", "pol"))
+```
+
+`updatedDatabase()` returns an R list. It keeps untouched headers, sets
+and parameters and converts updated coefficients back to the original
+header order. It does not write a HAR file. Use `saveRDS(updated, path)`
+for a private R copy. Keep proprietary inputs and outputs out of version
+control.
+
+Use `saveState()` and `loadState()` for an exact continuation. Reloading
+exported inputs recomputes baseline coefficients, including welfare terms.
+For independent policies, parse once, clear shocks and reload the original
+database for each run. Reapply the intended closure and any swaps.
+
+For a HAR round trip, inspect the reader's representation of one-dimensional
+headers. Keep `SAVE` in regional order and preserve `DVER` and untouched
+headers. Reattach lost labels only after verifying the stored order against
+the sets. After reading the file back, compare names, dimensions, axis order
+and values at the storage precision, reload and repeat all seven checks.
