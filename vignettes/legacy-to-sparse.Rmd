@@ -13,8 +13,8 @@ vignette: >
 
 Use the sparse engine for full-size, unaggregated GTAP data. The legacy
 in-memory solver was not a practical route for the complete dataset in this
-project. It remains the API default for compatibility and is useful for
-smaller models, so select `engine = "sparse"` explicitly for large workloads.
+project. Sparse became the default for new data loads in 0.3.0.
+Select legacy explicitly when loading data to preserve the older workflow.
 
 This article demonstrates both runtimes on a small generated model. The
 fixture is deterministic and contains no external TABLO or HAR inputs; it
@@ -27,13 +27,6 @@ knitr::opts_chunk$set(
   warning = FALSE,
   message = FALSE
 )
-helperPath = if (file.exists("helpers.R")) {
-  "helpers.R"
-} else {
-  file.path("vignettes", "helpers.R")
-}
-source(helperPath, local = knitr::knit_global())
-fixture = makeFirstSimulationFixture()
 ```
 
 ## Use sparse execution for large models
@@ -46,6 +39,9 @@ When changing an existing model to a different engine, load its data again so
 the runtime state matches the selected engine.
 
 ```{r sparse-solve}
+source(system.file("examples", "three-region.R", package = "GEModelR", mustWork = TRUE),
+       local = TRUE)
+fixture = makeFirstSimulationFixture()
 sparseModel = GEModelR::GEModel$new()
 sparseModel$loadTablo(fixture$tabloPath)
 sparseModel$setClosure("tax")
@@ -62,10 +58,11 @@ sparseModel$solveModel(
 
 ## Keep the legacy engine for compatibility and small models
 
-The legacy engine remains the default for existing code. Load the same small
+The legacy engine is available explicitly. Load the same small
 fixture with `engine = "legacy"` to keep its runtime state consistent with the
-solver call. This example illustrates compatibility; it is not the recommended
-path for a full-size GTAP dataset.
+solver call. Omitting `engine` on the solve now follows that choice.
+A restored legacy checkpoint also keeps its engine. Load legacy explicitly
+if your script relies on inferred closures or preallocated `variableValues`.
 
 ```{r legacy-solve}
 legacyModel = GEModelR::GEModel$new()
@@ -76,7 +73,6 @@ legacyModel$setShocks(setNames(4, 'tax["south"]'))
 legacyModel$solveModel(
   iter = 1,
   steps = 1,
-  engine = "legacy",
   postsim = FALSE
 )
 ```

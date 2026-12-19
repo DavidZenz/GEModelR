@@ -1,4 +1,16 @@
-# GEModelR 0.2.0 (release candidate)
+# GEModelR 0.3.0
+
+- **Breaking change.** `loadData()` now defaults to the sparse engine and
+  Matrix remains its default backend. To keep the former behavior, use
+  `loadData(inputs, engine = "legacy")`. See `MIGRATION.md` for closure and
+  shock setup.
+- `solveModel()` and `estimateMemory()` follow the loaded or restored engine.
+  Explicit engine mismatches still raise an error. Version 0.3.0 restores
+  checkpoints written by 0.1.0, 0.1.1 and 0.2.0, including 0.2.0 swaps.
+- The introductory guides now include runnable setup. The GTAP guides
+  show how to load data and check convergence against the requested tariff.
+
+# GEModelR 0.2.0
 
 ## Numerical checks and GTAP validation
 

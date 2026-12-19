@@ -186,9 +186,9 @@
 #' shocks, solving with the legacy or sparse engine, and inspecting the
 #' resulting model state and solve diagnostics. Use the model methods for
 #' supported state changes rather than modifying compiler, index, or cache
-#' fields directly. For full-scale GTAP data, select the sparse runtime; the
-#' legacy in-memory engine remains the API default for compatibility and
-#' smaller workloads. Sparse backend support tiers are documented in the
+#' fields directly. New data loads use sparse execution by default.
+#' Choose legacy explicitly when loading data for older workflows.
+#' Solves and memory estimates use the loaded engine. See the
 #' package help. SuiteSparse is recognized but unavailable in supported builds.
 #'
 #' @name GEModel
@@ -347,9 +347,9 @@ GEModel = setRefClass(
       .postsimRecord <<- list()
       invisible(.self)
     },
-    loadData = function(inputData, engine = c("legacy", "sparse")) {
+    loadData = function(inputData, engine = c("sparse", "legacy")) {
       engine = .gemodelr_match_arg(
-        engine, c("legacy", "sparse"), "loadData", "engine",
+        engine, c("sparse", "legacy"), "loadData", "engine",
         "Call loadData() with engine = 'legacy' or engine = 'sparse'"
       )
       .gemodelr_require_tablo(.self, "loadData")
@@ -499,13 +499,16 @@ GEModel = setRefClass(
     setMemoryBudget = function(bytes) {
       sparse_set_memory_budget_state(.self, bytes)
     },
-    estimateMemory = function(engine = c("legacy", "sparse"),
+    estimateMemory = function(engine = NULL,
                               postsim = TRUE, backend = "Matrix") {
-      engine = .gemodelr_match_arg(
-        engine, c("legacy", "sparse"), "estimateMemory", "engine",
-        "Call estimateMemory() with engine = 'legacy' or engine = 'sparse'"
-      )
+      if (!is.null(engine)) {
+        engine = .gemodelr_match_arg(
+          engine, c("legacy", "sparse"), "estimateMemory", "engine",
+          "Call estimateMemory() with engine = 'legacy' or engine = 'sparse'"
+        )
+      }
       .gemodelr_require_runtime(.self, "estimateMemory", engine)
+      engine = loadedEngine
       backend = .gemodelr_match_arg(
         backend, if (engine == "sparse") .sparse_backend_ids else "Matrix",
         "estimateMemory", "backend", "Use a sparse backend ID with engine = 'sparse'"
@@ -714,16 +717,14 @@ GEModel = setRefClass(
       return(iterationSolution)
     },
     solveModel = function(iter = 3, steps = c(1,3),
-                          engine = c("legacy", "sparse"),
+                          engine = NULL,
                           postsim = TRUE, diagnostics = FALSE,
                           output = c("full", "compact"),
                           variables = NULL, dimensions = NULL,
                           backend = "Matrix",
                           reduction = c("auto", "off", "on"),
                           memory_budget = NULL) {
-      requested_engine = if (identical(engine, c("legacy", "sparse"))) {
-        "legacy"
-      } else engine
+      requested_engine = if (is.null(engine)) loadedEngine else engine
       requested_backend = backend
       diagnostics_requested = isTRUE(diagnostics)
       solve_started = proc.time()[[3L]]
@@ -732,13 +733,16 @@ GEModel = setRefClass(
         requested_backend = requested_backend
       )
       tryCatch({
-      engine = .gemodelr_match_arg(
-        engine, c("legacy", "sparse"), "solveModel", "engine",
-        "Call solveModel() with engine = 'legacy' or engine = 'sparse'"
-      )
+      if (!is.null(engine)) {
+        engine = .gemodelr_match_arg(
+          engine, c("legacy", "sparse"), "solveModel", "engine",
+          "Call solveModel() with engine = 'legacy' or engine = 'sparse'"
+        )
+      }
       .gemodelr_validate_solve_counts(iter, steps)
       .gemodelr_validate_solve_flags(postsim, diagnostics)
       .gemodelr_require_runtime(.self, "solveModel", engine)
+      engine = loadedEngine
       if (engine == "legacy") {
         legacy_output = if (identical(output, c("full", "compact"))) {
           "full"

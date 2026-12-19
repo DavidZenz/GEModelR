@@ -21,51 +21,41 @@ knitr::opts_chunk$set(
   warning = FALSE,
   message = FALSE
 )
-helperPath = if (file.exists("helpers.R")) {
-  "helpers.R"
-} else {
-  file.path("vignettes", "helpers.R")
-}
-source(helperPath, local = knitr::knit_global())
 ```
 
 ## Prepare a small model
 
 Create the model object, parse its TABLO equations, define the closure, and
-load the in-memory data with the sparse engine.
+load the in-memory data. The example file ships with GEModelR 0.3.0.
+The default engine is sparse.
 
 ```{r prepare-model}
+source(system.file("examples", "three-region.R", package = "GEModelR", mustWork = TRUE),
+       local = TRUE)
 fixture = makeFirstSimulationFixture()
 model = GEModelR::GEModel$new()
 model$loadTablo(fixture$tabloPath)
 model$setClosure("tax")
-model$loadData(fixture$inputData, engine = "sparse")
+model$loadData(fixture$inputData)
 ```
 
 ## Apply a shock and solve
 
-The indexed shock changes the tax variable in the south region. The example
-selects the supported Matrix sparse backend explicitly and disables
-post-simulation updates so the reported values are only the solver result.
+The shock raises the tax by four in the south. The model uses the loaded
+engine and the default Matrix backend. Turning off post-simulation updates
+leaves the initial stocks unchanged.
 
 ```{r solve-model}
 model$setShocks(setNames(4, 'tax["south"]'))
-model$solveModel(
-  iter = 1,
-  steps = 1,
-  engine = "sparse",
-  postsim = FALSE,
-  diagnostics = TRUE,
-  output = "full",
-  backend = "Matrix",
-  reduction = "off"
-)
+model$solveModel(iter = 1, steps = 1, postsim = FALSE, diagnostics = TRUE)
 ```
 
 ## Inspect the result
 
 The solution follows the fixture's region order. The diagnostics envelope
-records which engine and backend handled the solve.
+records which engine and backend handled the solve. The southern response
+is six because the weight is 1.5 and the shock is four. The other two
+regions have zero shocks.
 
 ```{r inspect-result}
 data.frame(

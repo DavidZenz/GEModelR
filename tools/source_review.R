@@ -30,7 +30,7 @@ sourceReviewFiles = function(root) {
     paths[!grepl("[.](o|so|dll|dylib|a)$|/symbols[.]rds$", paths)]
   }
   files = c("DESCRIPTION", "NAMESPACE", walk("R"), native("src"),
-            native("inst/cpp"), walk("inst/compatibility"),
+            native("inst/cpp"), walk("inst/compatibility"), "inst/examples/three-region.R",
             walk("tests/testthat/fixtures"), walk("inst/migration"),
             "inst/tools/refresh_phase02_baselines.R", "tools/source_review.R",
             "tools/check_serialization_bugfix.R", "tools/check_identity_migration.R",

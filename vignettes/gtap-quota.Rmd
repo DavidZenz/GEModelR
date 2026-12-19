@@ -17,7 +17,7 @@ the importing government collects the rent. Other rent allocations need
 their own income equations.
 
 Use a small local GTAP v7 aggregation and the `db` input list described in
-the GTAP scenarios guide. Choose a flow with positive trade. For an absolute
+the [GTAP scenarios guide](gtap-scenarios.html). Choose a flow with positive trade. For an absolute
 quota, replace `target` with `100 * (quota / baseVolume - 1)` using comparable
 physical units.
 
@@ -84,7 +84,8 @@ the change in `100 * (VMSB / VCIF - 1)` in percentage points.
 ```{r replay, eval=FALSE}
 model$setShocks(NULL)
 g$setStandardClosure()
-forward = function(points, iter = 3, steps = c(1, 3)) {
+reportSteps = c(4, 8, 12)
+forward = function(points, steps = reportSteps, replay = FALSE) {
   model$setShocks(NULL)
   model$loadData(db, engine = "sparse")
   shock = g$tariffShock("chm", "chn", "pol", points)
@@ -93,26 +94,27 @@ forward = function(points, iter = 3, steps = c(1, 3)) {
     stop("Review accounts and bilateral flows")
   }
   model$setShocks(shock)
-  model$solveModel(engine = "sparse", iter = iter, steps = steps,
+  model$solveModel(engine = "sparse", iter = 3, steps = steps,
                    postsim = FALSE)
+  if (replay) return(g$checkReplay(plan, targets))
   g$collectResults()$qxs["chm", "chn", "pol"] - target
 }
 reported = uniroot(forward, bounds, tol = 1e-7)$root
-replay = function(iter, steps) {
-  model$setShocks(NULL)
-  model$loadData(db, engine = "sparse")
-  plan = g$checkScenario(g$tariffShock("chm", "chn", "pol", reported))
-  stopifnot(plan$passed)
-  forward(reported, iter, steps)
-  g$checkReplay(plan, targets)
+policy = forward(reported, replay = TRUE)
+finer = forward(reported, steps = c(6, 12, 18), replay = TRUE)
+print(policy$comparisons)
+print(finer$comparisons)
+if (!policy$passed || !finer$passed) {
+  print(policy$accounts)
+  print(finer$accounts)
+  stop("Refine the fit and repeat both replays before reporting")
 }
-policy = replay(3, c(1, 3))
-finer = replay(1, c(4, 8, 12))
-policy$comparisons
-finer$comparisons
 ```
 
-Review both tables and the post-solve accounts. Matching volume at the
+Use the same integration method for the fit and the reporting replay.
+A trial at zero can be useful for bracketing even though it has no active
+shock. The fitted policy must pass the full replay. Review both tables and
+the post-solve accounts. Matching volume at the
 reporting steps can still leave a gap in the updated duty or at finer steps.
 If either comparison fails, refine the integration and repeat the fit before
 reporting. Interpret the wedge under the assumed rent allocation.

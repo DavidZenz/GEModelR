@@ -3,7 +3,7 @@
 Run from the development Git checkout, choosing one committed revision:
 
 ```sh
-rtk node tools/release/prepare-release.cjs prepare --source-ref HEAD --output /tmp/GEModelR-release-packet --tag v0.2.0
+rtk node tools/release/prepare-release.cjs prepare --source-ref HEAD --output /tmp/GEModelR-release-packet --tag v0.3.0
 rtk node tools/release/prepare-release.cjs verify --packet /tmp/GEModelR-release-packet
 ```
 
@@ -63,6 +63,13 @@ isolated local repository without a remote. The new commit has exactly that
 parent and the selected files and modes. The private inventory binds the
 parent and tag objects. Verify checks them again and rejects unrelated refs.
 Neither checkout is changed. No tag is created.
+
+If the previous version reached public `main` without a release tag, also
+pass `--prior-packet /path/to/retained-packet` when staging. Verify its
+review digest against the previous publication record first. Staging requires
+publication readiness and exact agreement on the parent commit, tree,
+package version and previous tag objects. The new private inventory retains
+the previous packet digest. All normal ancestry and increment checks apply.
 
 Omitting both options is reserved for the first publication of an empty
 repository. That mode produces a single root and cannot update GEModelR's
@@ -124,7 +131,7 @@ The standalone smoke is invoked in a fresh process with an already supported
 isolated package library:
 
 ```sh
-rtk proxy env GEModelR_TEST_LIBRARY=/tmp/release-library GEModelR_EXPECTED_VERSION=0.2.0 GEModelR_DISTRIBUTION_CHANNEL=local GEModelR_EXPECTED_SOURCE_COMMIT=FULL_COMMIT Rscript --vanilla /tmp/GEModelR-release-packet/public/run-installed-release-smoke.R
+rtk proxy env GEModelR_TEST_LIBRARY=/tmp/release-library GEModelR_EXPECTED_VERSION=0.3.0 GEModelR_DISTRIBUTION_CHANNEL=local GEModelR_EXPECTED_SOURCE_COMMIT=FULL_COMMIT Rscript --vanilla /tmp/GEModelR-release-packet/public/run-installed-release-smoke.R
 ```
 
 Use `local`, `github`, or `runiverse` as the channel. For GitHub, the caller must
@@ -188,13 +195,13 @@ failure with its raw evidence retained.
 
 ## Check the registered package name
 
-The published v3 evidence format uses `--patch-version`. For 0.2.0 the
-permitted previous registration is exactly 0.1.1. The checks still require
+The published v3 evidence format uses `--patch-version`. For 0.3.0 the
+permitted previous registration is exactly 0.2.0. The checks still require
 the canonical repository, a single matching search result, the same owner
 and the R-universe build at the current public `main` commit.
 
 ```sh
-rtk Rscript --vanilla tools/check_name_availability.R --name GEModelR --check-kind release --authorized-repository DavidZenz/GEModelR --patch-version 0.2.0 --output /tmp/GEModelR-0.2.0-name-review.md
+rtk Rscript --vanilla tools/check_name_availability.R --name GEModelR --check-kind release --authorized-repository DavidZenz/GEModelR --patch-version 0.3.0 --output /tmp/GEModelR-0.3.0-name-review.md
 ```
 
 Keep the generated report private pending review. A successful lookup does

@@ -146,6 +146,44 @@ for (article in c("backend-selection", "diagnostics-memory-budgeting")) {
   vignette_help_target(page, installed_html, paste0("installed ", article))
 }
 
+# Execute only the code a reader can copy, in a fresh installed R session.
+# The backend article also contains a deliberate unavailable-backend request.
+visible_script = file.path(build_root, "visible-examples.R")
+visible_examples = function() {
+  args = commandArgs(trailingOnly = TRUE)
+  .libPaths(c(args[[1L]], .libPaths()))
+  pages = c("first-simulation", "backend-selection", "diagnostics-memory-budgeting",
+            "legacy-to-sparse", "closure-swaps")
+  for (article in pages) {
+    html = xml2::read_html(file.path(args[[2L]], paste0(article, ".html")))
+    code = xml2::xml_text(xml2::xml_find_all(
+      html, "//pre/code[contains(@class,'sourceCode') and contains(@class,' r')]"
+    ))
+    if (!length(code)) stop("Missing R example in ", article)
+    env = new.env(parent = globalenv())
+    for (block in code) {
+      if (article == "backend-selection" && grepl('backend = "SuiteSparse"', block, fixed = TRUE)) {
+        failure = tryCatch(eval(parse(text = block), env), error = identity)
+        stopifnot(inherits(failure, "error"), grepl("unavailable", conditionMessage(failure)))
+      } else {
+        eval(parse(text = block), env)
+      }
+    }
+    if (article == "first-simulation") {
+      stopifnot(identical(env$model$loadedEngine, "sparse"),
+                identical(env$model$lastDiagnostics$solver_backend, "Matrix"),
+                isTRUE(all.equal(unname(env$model$solution), c(0, 6, 0))))
+    }
+  }
+}
+writeLines(c("run = ", deparse(visible_examples), "run()"), visible_script)
+vignette_help_process(
+  file.path(R.home("bin"), "Rscript"),
+  c("--vanilla", shQuote(visible_script), shQuote(library_root), shQuote(installed_doc)),
+  build_root, environment
+)
+cat("PASS visible examples in five installed vignettes\n")
+
 utils::untar(archives[[1L]], exdir = unpack_root)
 package_directories = list.dirs(unpack_root, recursive = FALSE, full.names = TRUE)
 package_directories = package_directories[file.exists(

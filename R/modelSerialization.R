@@ -201,10 +201,10 @@
     return(invisible("current"))
   }
 
-  # Both published schema-1 writers share the current lineage fingerprint.
-  # Keep the older GEModelR path separate from predecessor normalization.
-  if (identical(current$version, "0.2.0") &&
-      lineage$version %in% c("0.1.0", "0.1.1")) {
+  # Only reviewed earlier GEModelR formats with the exact current fingerprint.
+  # Schema 2 also requires a writer that supports coordinate swaps.
+  if (identical(current$version, "0.3.0") &&
+      lineage$version %in% c("0.1.0", "0.1.1", "0.2.0")) {
     prior = current
     prior$version = unname(lineage$version)
     if (identical(lineage, prior)) return(invisible("current"))
@@ -680,7 +680,8 @@
     .serialization_stop("schema version is unsupported")
   }
   lineage = .serialization_validate_package_lineage(payload$package_lineage)
-  if (partial && !identical(payload$package_lineage, .serialization_current_package_lineage())) {
+  if (partial && (!identical(lineage, "current") ||
+                  payload$package_lineage$version %in% c("0.1.0", "0.1.1"))) {
     .serialization_stop("package lineage does not support schema 2")
   }
   if (!is.character(payload$engine) || length(payload$engine) != 1L ||

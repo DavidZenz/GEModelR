@@ -250,7 +250,7 @@ name_check_patch_queries = function(name, repository, version, kind) {
   if (!identical(kind, "release") ||
       !parts(repository, "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$") ||
       !identical(sub(".*/", "", repository), name) ||
-      !(identical(version, "0.2.0") ||
+      !(identical(version, "0.2.0") || identical(version, "0.3.0") ||
         parts(version, "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.][1-9][0-9]*$"))) {
     name_check_fail("NAME_PATCH_REGISTRATION_INVALID")
   }
@@ -310,8 +310,8 @@ name_check_verify_patch_registration = function(name, repository, version, kind,
   expected_patch = suppressWarnings(as.integer(sub("^.*[.]", "", version)))
   # Version 3 evidence uses the historical patch fields. Only allow the
   # explicit release sequence here. Never infer a previous minor's last patch.
-  previous = if (identical(version, "0.2.0")) "0.1.1" else
-    paste(prefix, expected_patch - 1L, sep = ".")
+  previous = switch(version, "0.2.0" = "0.1.1", "0.3.0" = "0.2.0",
+                    paste(prefix, expected_patch - 1L, sep = "."))
   oid = ref[["object"]][["sha"]]
   id = gh[["owner"]][["id"]]
   if (!identical(result[[1L]][["Package"]], name) ||

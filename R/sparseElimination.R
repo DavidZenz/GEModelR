@@ -96,6 +96,10 @@ sparse_elimination_family = function(index, state, selected_sets,
     stop("Structured elimination row/column block IDs do not match",
          call. = FALSE)
   }
+  if (!length(row_values)) {
+    stop("No matching structured elimination blocks. Use backend = 'Matrix' for this layout.",
+         call. = FALSE)
+  }
   remap = integer(max(row_values) + 1L)
   remap[row_values + 1L] = seq_along(row_values) - 1L
   row_group[row_group >= 0L] = remap[row_group[row_group >= 0L] + 1L]

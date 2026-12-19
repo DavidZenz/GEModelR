@@ -469,7 +469,23 @@ function importPublicHistory(root, repository, manifest, options) {
     if (!ancestry.has(git(base, ["rev-parse", ref + "^{commit}"]).trim())) fail("INVALID_PUBLIC_TAG");
   }
   const previous = parseDescription(git(base, ["show", parent + ":DESCRIPTION"], null));
-  if (!tags.some(({ ref }) => ref === "refs/tags/v" + previous.version)) fail("INVALID_PUBLIC_TAG");
+  const record = { parent, tags };
+  if (options.priorPacket !== undefined) {
+    // A published source snapshot can precede its release tag. Only a
+    // qualified packet for the exact public tip can stand in for that tag.
+    const prior = readVerifiedPacket({ packet: options.priorPacket });
+    validatePublicationReadiness(prior.manifest);
+    if (prior.manifest.version !== previous.version ||
+        prior.manifest.public_source_commit !== parent ||
+        prior.manifest.public_source_tree !== git(base, ["rev-parse", parent + "^{tree}"]).trim()) {
+      fail("INVALID_PUBLIC_PARENT");
+    }
+    const earlierTags = previousTags(path.join(prior.root, "private/public-source"));
+    if (json(earlierTags) !== json(tags)) fail("INVALID_PUBLIC_TAG");
+    record.prior_packet_sha256 = prior.manifest.content_sha256;
+  } else if (!tags.some(({ ref }) => ref === "refs/tags/v" + previous.version)) {
+    fail("INVALID_PUBLIC_TAG");
+  }
   const before = previous.version.split(/[.-]/).map(Number);
   const next = manifest.version.split(/[.-]/).map(Number);
   let difference = 0;
@@ -482,7 +498,7 @@ function importPublicHistory(root, repository, manifest, options) {
   if (git(repository, ["rev-parse", "FETCH_HEAD"]).trim() !== parent ||
       json(previousTags(repository)) !== json(tags)) fail("PUBLIC_SOURCE_IDENTITY_MISMATCH");
   git(repository, ["update-ref", "refs/heads/main", parent]);
-  writeFile(root, parentRecord, json({ parent, tags }));
+  writeFile(root, parentRecord, json(record));
 }
 
 function verifyPublicHistory(root, repository, manifest) {
@@ -490,7 +506,8 @@ function verifyPublicHistory(root, repository, manifest) {
   let prior = { parent: "", tags: [] };
   if (fs.existsSync(path.join(root, parentRecord))) {
     prior = JSON.parse(readPacketFile(root, parentRecord));
-    if (!OID.test(prior.parent) || !Array.isArray(prior.tags) || !prior.tags.length) {
+    if (!OID.test(prior.parent) || !Array.isArray(prior.tags) || !prior.tags.length ||
+        (prior.prior_packet_sha256 !== undefined && !SHA256.test(prior.prior_packet_sha256))) {
       fail("INVALID_PUBLIC_PARENT");
     }
   }
@@ -549,7 +566,8 @@ function stagePublicSource(options) {
     // SHA-1 is Git's original format; avoid newer init options on older clients.
     git(repository, ["init", "--quiet", ...(algorithm === "sha256" ? ["--object-format=sha256"] : [])]);
     git(repository, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-    if (options.publicBase !== undefined || options.publicParent !== undefined) {
+    if (options.publicBase !== undefined || options.publicParent !== undefined ||
+        options.priorPacket !== undefined) {
       importPublicHistory(root, repository, manifest, options);
     }
     for (const entry of manifest.source_entries.filter((item) => policy.include.includes(item.path))) {
@@ -845,7 +863,7 @@ function main(argv) {
   const command = argv[0];
   const allowed = command === "prepare" ? ["--source-ref", "--output", "--tag"] :
     command === "qualify" ? ["--packet", "--library"] :
-    command === "stage-public-source" ? ["--packet", "--public-base", "--public-parent"] :
+    command === "stage-public-source" ? ["--packet", "--public-base", "--public-parent", "--prior-packet"] :
     command === "verify" ? ["--packet"] : [];
   if (!allowed.length) fail("INVALID_COMMAND");
   const values = {};
@@ -863,7 +881,8 @@ function main(argv) {
   const result = command === "prepare" ? prepareReleasePacket({
     sourceRef: values["--source-ref"], output: values["--output"], tag: values["--tag"]
   }) : command === "stage-public-source" ? stagePublicSource({ packet: values["--packet"],
-    publicBase: values["--public-base"], publicParent: values["--public-parent"] }) :
+    publicBase: values["--public-base"], publicParent: values["--public-parent"],
+    priorPacket: values["--prior-packet"] }) :
     command === "qualify" ? qualifyReleasePacket({ packet: values["--packet"], library: values["--library"] }) :
       verifyReleasePacket({ packet: values["--packet"], forPublication });
   process.stdout.write(json(result));

@@ -11,13 +11,15 @@ and developed its sparse and native solvers. The reviewed public-domain/CC0
 [tabloToR baseline](https://github.com/mivanic/tabloToR/tree/7e063c65a19713857ed13023f8b77dad45b15c90)
 was written by Maros Ivanic. See the [dependency license audit](inst/compatibility/DEPENDENCY-LICENSE-AUDIT.md).
 
-Public release remains pending for GEModelR 0.2.0. The indexed closure
-swaps and GTAP helpers require this candidate. See `NEWS.md` for migration
-guidance from 0.1.1.
+**Version guide.** The [0.2.0 source](https://github.com/DavidZenz/GEModelR/commit/6514008dc387504f73d0684ee87d8d12e570f608)
+includes indexed closure swaps and the GTAP helpers. GEModelR 0.3.0 makes
+sparse execution the default. Read the [migration guide](MIGRATION.md)
+before upgrading a legacy workflow.
 
 ## Install
 
-Install GEModelR from R-universe:
+R-universe builds may lag behind GitHub. Install from R-universe and check
+the version before following a guide.
 
 ```r
 install.packages(
@@ -27,16 +29,22 @@ install.packages(
     CRAN = "https://cloud.r-project.org"
   )
 )
+packageVersion("GEModelR")
 ```
 
 Check the [R-universe build metadata](https://davidzenz.r-universe.dev/api/packages/GEModelR)
-for current platform build availability. To build the current source from
-GitHub, install `remotes` and use:
+for current platform build availability. For the source on GitHub, install
+the vignette dependencies and enable guide builds. Rendering requires Pandoc.
 
 ```r
-install.packages("remotes")
-remotes::install_github("DavidZenz/GEModelR", ref = "main")
+install.packages(c("remotes", "knitr", "rmarkdown"))
+remotes::install_github("DavidZenz/GEModelR", ref = "main", build_vignettes = TRUE)
+packageVersion("GEModelR")
 ```
+
+To install from a local 0.3.0 checkout, run
+`remotes::install_local(".", build_vignettes = TRUE)` from the package root.
+Restart R after upgrading a loaded package.
 
 Source installation requires a working compiler toolchain for your R and
 platform. Package dependencies are listed in `DESCRIPTION` and are installed
@@ -51,8 +59,20 @@ for compatibility details.
 
 ## Start here
 
-Create a model with `model = GEModelR::GEModel$new()`. The package exports
-`GEModel` and provides optional GTAP helpers through `model$gtap()`.
+With 0.3.0, try a three-region simulation using the example that ships with
+the package. A tax shock of four in the south produces a response of six.
+
+```r
+source(system.file("examples", "three-region.R", package = "GEModelR", mustWork = TRUE))
+fixture = makeFirstSimulationFixture()
+model = GEModelR::GEModel$new()
+model$loadTablo(fixture$tabloPath)
+model$setClosure("tax")
+model$loadData(fixture$inputData)
+model$setShocks(c('tax["south"]' = 4))
+model$solveModel(iter = 1, steps = 1, postsim = FALSE)
+model$solution
+```
 
 The [first-simulation guide](vignettes/first-simulation.Rmd) is the quickest
 way to try GEModelR. It creates a small model and input arrays locally, so it
@@ -68,19 +88,17 @@ For package help, use `help(package = "GEModelR")` or
 
 ## Engines and solver backends
 
-The `GEModel` object loads TABLO text and model data, applies a closure and
-shocks, and runs a simulation. For API compatibility, `loadData()` still
-defaults to the legacy engine; it remains useful for smaller models and
-existing workflows. Its in-memory approach is not practical for the full GTAP
-workload. Use `engine = "sparse"` for full-scale GTAP, with a supported
-structured-R backend when the model has a recognized GTAP-family block layout.
-Use the same engine in `loadData()` and `solveModel()`.
+From 0.3.0, `loadData()` selects sparse execution and `solveModel()` and
+`estimateMemory()` use the loaded or restored engine. To keep the old
+behavior, call `model$loadData(inputs, engine = "legacy")`. To switch
+engines, reload inputs and reapply coordinate swaps. On 0.2.0 specify
+`engine = "sparse"` on the load, estimate and solve calls for sparse execution.
 
 | Choice | Intended use |
 | --- | --- |
 | `engine = "sparse", backend = "Matrix"` | Supported general-purpose sparse solver and default sparse backend. |
 | `backend = "StructuredSchur"` or `"StructuredSchurFGMRES"` | Supported structured-R methods for recognized GTAP-family layouts and the intended route for full-scale GTAP solves. |
-| `engine = "legacy"` | API default for compatibility and smaller workloads; not practical for the whole GTAP workload. |
+| `engine = "legacy"` | Explicit compatibility choice for smaller models and older scripts. |
 | `backend = "SparseM"` | Recognized for compatibility; not a currently supported solver choice. |
 | `backend = "StructuredSchurFGMRESCpp"` | Compatibility-only identifier, not a supported solver choice. C++ sparse-kernel optimization remains development and qualification work. |
 

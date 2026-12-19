@@ -8,27 +8,25 @@
 \description{
 GEModelR interprets GEMPACK-style TABLO models in R. The supported public
 facade is the \code{GEModel} reference-class generator. Its integer-indexed
-sparse runtime targets low-memory, full-scale simulations. The legacy
-in-memory runtime remains the API default for compatibility and smaller
-models; it is not practical for the complete GTAP workload used in this
-project.
+sparse runtime is the default from version 0.3.0. Select the legacy
+in-memory engine explicitly for workflows that depend on its state.
 }
 \section{Supported workflow}{
 
-Create an instance with \code{GEModel$new()}, load a TABLO file with
-\code{loadTablo()}, and load its input data with \code{loadData()}. The
-\code{engine} selected by \code{loadData()} initializes the model runtime;
-\code{solveModel()} must use the same engine. To change engines, load the
-data again. Configure model closure and shocks with \code{setClosure()} and
-\code{setShocks()}, then solve and inspect the instance's solution,
-\code{variableValues}, compact output, and \code{lastDiagnostics} fields.
+Choose the engine once with \code{loadData()}. Both \code{estimateMemory()}
+and \code{solveModel()} use the loaded engine if their \code{engine}
+argument is omitted or \code{NULL}. An explicit choice must match the
+loaded engine. Checkpoints retain their engine. To switch engines, reload
+the data and reapply any coordinate swaps. For older scripts that use
+legacy state, specify \code{engine = "legacy"} when loading the data.
 
 \preformatted{
 model <- GEModel$new()
 model$loadTablo("model.tab")
-model$loadData(input_data, engine = "sparse")
+model$setClosure(exogenous_variables)
+model$loadData(input_data)
 model$setShocks(shocks)
-model$solveModel(engine = "sparse", backend = "Matrix")
+model$solveModel()
 }
 }
 
@@ -37,7 +35,7 @@ model$solveModel(engine = "sparse", backend = "Matrix")
 The supported reference-class methods are:
 \describe{
   \item{\code{loadTablo(tabloPath)}}{Parse and compile a TABLO model.}
-  \item{\code{loadData(inputData, engine = c("legacy", "sparse"))}}{Load
+  \item{\code{loadData(inputData, engine = c("sparse", "legacy"))}}{Load
     input data and initialize the selected runtime.}
   \item{\code{setShocks(shocks)}}{Set explicit model shocks.}
   \item{\code{setClosure(exogenous_variables)}}{Set whole exogenous variables,
@@ -50,12 +48,11 @@ The supported reference-class methods are:
   \item{\code{gtap()}}{Return GTAP v7 helper functions bound to this model.}
   \item{\code{setMemoryBudget(bytes)}}{Set this instance's sparse memory
     budget in bytes.}
-  \item{\code{estimateMemory(engine = c("legacy", "sparse"), postsim = TRUE, backend = "Matrix")}}{Estimate
+  \item{\code{estimateMemory(engine = NULL, postsim = TRUE, backend = "Matrix")}}{Estimate
     memory requirements for the selected runtime. Pass the same sparse
     backend as in \code{solveModel()} to include its workspace estimates.}
-  \item{\code{solveModel(iter = 3, steps = c(1, 3), engine = c("legacy", "sparse"), postsim = TRUE, diagnostics = FALSE, output = c("full", "compact"), variables = NULL, dimensions = NULL, backend = "Matrix", reduction = c("auto", "off", "on"), memory_budget = NULL)}}{Solve
-    with an explicit engine and, for the sparse engine, an independent
-    requested backend.}
+  \item{\code{solveModel(iter = 3, steps = c(1, 3), engine = NULL, postsim = TRUE, diagnostics = FALSE, output = c("full", "compact"), variables = NULL, dimensions = NULL, backend = "Matrix", reduction = c("auto", "off", "on"), memory_budget = NULL)}}{Solve
+    with the loaded engine. The sparse engine uses Matrix by default.}
   \item{\code{retryPostsim(diagnostics = FALSE)}}{Retry postsimulation from
     accepted numerical state without solving again.}
   \item{\code{saveState(file)} and \code{loadState(file)}}{Save or restore a

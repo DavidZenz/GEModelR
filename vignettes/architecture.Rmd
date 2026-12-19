@@ -14,10 +14,10 @@ vignette: >
 This guide maps the public model workflow to the R and native subsystems that
 implement it. The supported entry point is the `GEModel` reference-class
 generator. Call its methods to load a TABLO model and data, configure a
-closure and shocks, solve, and inspect results. For full-size, unaggregated
-GTAP data, use the sparse runtime: the original in-memory path was not
-practical for the complete workload. The legacy engine remains the default
-for API compatibility and is useful for smaller models. Compiler, index,
+closure and shocks, solve, and inspect results. New data loads
+select sparse execution. Estimates and solves inherit that choice, including
+after checkpoint restoration. Choose legacy explicitly for compatibility
+when loading data. Compiler, index,
 cache, and source-data fields are implementation state; they are not supported
 mutation inputs.
 

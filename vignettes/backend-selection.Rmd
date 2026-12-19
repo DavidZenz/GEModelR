@@ -12,7 +12,7 @@ vignette: >
 
 The `engine` and `backend` arguments make different choices. The engine sets
 the model runtime; the backend selects an implementation only within sparse
-execution. The legacy engine remains the default. Within sparse execution,
+execution. Sparse is the default from 0.3.0. Within sparse execution,
 `Matrix` is the supported general-purpose backend and the default backend.
 
 This article uses the package's generated three-region fixture, so it can be
@@ -25,21 +25,17 @@ knitr::opts_chunk$set(
   warning = FALSE,
   message = FALSE
 )
-helperPath = if (file.exists("helpers.R")) {
-  "helpers.R"
-} else {
-  file.path("vignettes", "helpers.R")
-}
-source(helperPath, local = knitr::knit_global())
-fixture = makeFirstSimulationFixture()
 ```
 
 ## Select the runtime and backend explicitly
 
-Select `engine = "sparse"` when loading data and solving. Then request the
-supported Matrix backend by its public identifier:
+This example spells out the defaults. You can omit the engine on a solve
+or estimate to reuse the engine selected by `loadData()` or `loadState()`.
 
 ```{r matrix-backend}
+source(system.file("examples", "three-region.R", package = "GEModelR", mustWork = TRUE),
+       local = TRUE)
+fixture = makeFirstSimulationFixture()
 model = GEModelR::GEModel$new()
 model$loadTablo(fixture$tabloPath)
 model$setClosure("tax")

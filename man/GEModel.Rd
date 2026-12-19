@@ -11,9 +11,9 @@ interface for loading a TABLO model and its data, configuring closure and
 shocks, solving with the legacy or sparse engine, and inspecting the
 resulting model state and solve diagnostics. Use the model methods for
 supported state changes rather than modifying compiler, index, or cache
-fields directly. For full-scale GTAP data, select the sparse runtime; the
-legacy in-memory engine remains the API default for compatibility and
-smaller workloads. Sparse backend support tiers are documented in the
+fields directly. New data loads use sparse execution by default.
+Choose legacy explicitly when loading data for older workflows.
+Solves and memory estimates use the loaded engine. See the
 package help. SuiteSparse is recognized but unavailable in supported builds.
 }
 

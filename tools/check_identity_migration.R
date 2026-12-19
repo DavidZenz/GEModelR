@@ -1167,7 +1167,7 @@ identity_current_allowlist = function(root, historical) {
       !identical(identity_hash_file(identity_historical_allowlist_path(root)),
                  "48525c0d70630ba2011220db967bb19e674f1e80973bc06b9cab0e79e4370333") ||
       !identical(identity_hash_file(path),
-                 "9aad5cecdc097bd7be27de1488fb7d42d098c6b68bb6e956555a589d5f22daed")) {
+                 "40926951f03a8fd7c2d05d1caf06c027318b66d47a631be047bfd8692ba7db25")) {
     identity_abort("IDENTITY_CHANGES_DIGEST")
   }
   changes = read.csv(path, colClasses = "character", check.names = FALSE,

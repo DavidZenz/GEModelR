@@ -6,11 +6,11 @@ diagnostics, migration, and package development.
 
 ## Full-scale models
 
-For full-size, unaggregated GTAP data, select the sparse runtime when loading
-model data. The legacy in-memory engine remains the API default for compatibility
-and smaller models, but it was not practical for the complete GTAP workload used
-in this project. The supported `Matrix` backend handles general sparse systems;
-the structured R backends are intended for recognized GTAP-family layouts.
+From 0.3.0, `loadData()` defaults to sparse execution. Solves and memory
+estimates use the loaded engine. Specify `engine = "legacy"` when loading
+data for an older workflow. For 0.2.0, select sparse explicitly at load and
+solve time. Matrix is the general sparse backend. The structured R backends
+require a recognized GTAP-family layout.
 
 Native C++ kernels optimize sparse operations. The separately named
 `StructuredSchurFGMRESCpp` backend is compatibility-only, and its A/B benchmark
@@ -25,6 +25,9 @@ recommendation.
 
 ## Guides
 
+- [Swap individual closure coordinates](articles/closure-swaps.html)
+- [Check GTAP accounts and simulate a tariff](articles/gtap-scenarios.html)
+- [Calibrate and replay a quota](articles/gtap-quota.html)
 - [Move from legacy to sparse execution](articles/legacy-to-sparse.html)
 - [Diagnostics and memory budgeting](articles/diagnostics-memory-budgeting.html)
 - [External full-scale benchmarking](articles/external-full-scale-benchmarking.html)
@@ -48,5 +51,6 @@ install.packages(
 ```
 
 The pkgdown site is configured for GitHub Pages but has not yet been deployed.
-Until deployment, the installed package vignettes are available with
-`browseVignettes("GEModelR")`.
+Check `packageVersion("GEModelR")` after installation. Closure swaps and GTAP
+helpers require at least 0.2.0. For a GitHub installation, include
+`build_vignettes = TRUE` to use `browseVignettes("GEModelR")`.

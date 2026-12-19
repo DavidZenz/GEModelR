@@ -166,30 +166,31 @@ test_that("WF-REPEATED-SOLVE retains then clears shocks for both APIs", {
 })
 
 test_that("WF-DEFAULT-OMITTED and WF-DEFAULT-EXPLICIT are equivalent", {
-  legacy_omitted = GEModel$new()
-  legacy_omitted$loadTablo(three_region_fixture_path())
-  legacy_omitted$setClosure("tax")
-  legacy_omitted$loadData(three_region_input_data())
-  set_three_region_shocks(legacy_omitted, "preferred")
+  implicit = GEModel$new()
+  implicit$loadTablo(three_region_fixture_path())
+  implicit$setClosure("tax")
+  implicit$loadData(three_region_input_data())
+  set_three_region_shocks(implicit, "preferred")
 
-  legacy_explicit = make_three_region_model(engine = "legacy")
-  set_three_region_shocks(legacy_explicit, "preferred")
+  explicit = make_three_region_model(engine = "sparse")
+  set_three_region_shocks(explicit, "preferred")
 
   omitted_visible = withVisible(
-    legacy_omitted$solveModel(iter = 1, steps = 1)
+    implicit$solveModel(iter = 1, steps = 1)
   )
-  explicit_visible = withVisible(legacy_explicit$solveModel(
-    iter = 1, steps = 1, engine = "legacy", backend = "Matrix"
+  explicit_visible = withVisible(explicit$solveModel(
+    iter = 1, steps = 1, engine = "sparse", backend = "Matrix"
   ))
 
-  expect_identical(legacy_omitted$loadedEngine, "legacy")
+  expect_identical(implicit$loadedEngine, "sparse")
+  expect_identical(implicit$lastDiagnostics$engine, "sparse")
   expect_false(omitted_visible$visible)
   expect_false(explicit_visible$visible)
-  expect_equal(legacy_omitted$solution, legacy_explicit$solution,
+  expect_equal(implicit$solution, explicit$solution,
                tolerance = 1e-12)
   expect_identical(
-    describeCompatibilityStructure(legacy_omitted$solution),
-    describeCompatibilityStructure(legacy_explicit$solution)
+    describeCompatibilityStructure(implicit$solution),
+    describeCompatibilityStructure(explicit$solution)
   )
 
   sparse_omitted = make_three_region_model()
@@ -497,4 +498,62 @@ test_that("every workflow row is executable or visibly flagged", {
   unclassified = lines[grepl("`WF-UNCLASSIFIED`", lines, fixed = TRUE)]
   expect_length(unclassified, 1L)
   expect_match(unclassified, "FLAGGED-UNVERIFIED", fixed = TRUE)
+})
+
+test_that("loadData selects the engine for estimates, solves and reloads", {
+  model = GEModel$new()
+  expect_error(model$estimateMemory(), class = "GEModelR_validation_error")
+  expect_error(model$solveModel(), class = "GEModelR_validation_error")
+  model$loadTablo(three_region_fixture_path())
+  model$setClosure("tax")
+  expect_error(model$estimateMemory(), "requires model data")
+  expect_error(model$solveModel(), "requires model data")
+  for (engine in c("sparse", "legacy", "sparse")) {
+    if (engine == "legacy") {
+      model$loadData(three_region_input_data(), engine = engine)
+    } else {
+      model$loadData(three_region_input_data())
+    }
+    expect_identical(model$loadedEngine, engine)
+    expect_identical(model$estimateMemory(), model$estimateMemory(engine))
+    other = if (engine == "legacy") "sparse" else "legacy"
+    expect_error(model$estimateMemory(engine = other), "requested engine")
+    expect_error(model$solveModel(engine = other), "requested engine")
+    set_three_region_shocks(model, "preferred", c(1, 2, -1))
+    model$solveModel(iter = 1, steps = 1, diagnostics = TRUE)
+    expect_identical(model$lastDiagnostics$engine, engine)
+    expect_equal(unname(model$solution), c(1, 3, -2), tolerance = 1e-12)
+    expect_equal(as.numeric(model$data$stock), c(101, 203, 298))
+  }
+})
+
+test_that("0.2.0 checkpoints retain their runtime and coordinate swaps", {
+  saved = withr::local_tempfile()
+  for (engine in c("legacy", "sparse")) {
+    for (swapped in c(FALSE, TRUE)) {
+      model = make_three_region_model(engine)
+      if (swapped) model$swapClosure('tax["south"]', 'q["south"]')
+      model$saveState(saved)
+      payload = readRDS(saved)
+      expect_identical(payload$schema_version, if (swapped) 2L else 1L)
+      payload$package_lineage$version = "0.2.0"
+      saveRDS(payload, saved, version = 3L)
+      restored = GEModel$new()
+      restored$loadState(saved)
+      expect_identical(restored$loadedEngine, engine)
+      expect_identical(restored$.closureSwaps, model$.closureSwaps)
+      expect_identical(restored$estimateMemory(), restored$estimateMemory(engine))
+      shock = if (swapped) c('q["south"]' = 6) else c('tax["south"]' = 4)
+      restored$setShocks(shock)
+      restored$solveModel(iter = 1L, steps = 1L)
+      expect_identical(restored$lastDiagnostics$engine, engine)
+      expect_equal(unname(restored$data$tax["south"]), 4, tolerance = 1e-10)
+      expect_equal(unname(restored$data$q["south"]), 6, tolerance = 1e-10)
+      restored$saveState(saved)
+      expect_identical(readRDS(saved)$package_lineage, .serialization_current_package_lineage())
+      invalid = payload
+      invalid$package_lineage$source_fingerprint = strrep("0", 32L)
+      expectSerializationRejectedWithoutMutation(invalid, "package lineage")
+    }
+  }
 })

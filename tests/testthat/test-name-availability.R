@@ -955,6 +955,12 @@ test_that("a patch release can reuse its verified public R-universe registration
   expect_true(verify("0.2.0"))
   expect_error(verify("0.1.1"), "NAME_PATCH_REGISTRATION_INVALID")
   expect_error(check(evidence = minor, version = "0.3.0"), "NAME_PATCH_REGISTRATION_INVALID")
+  nextMinor = proof
+  nextMinor$package = charToRaw(sub("0.1.0", "0.2.0", package, fixed = TRUE))
+  tool$name_check_write_report(check(evidence = nextMinor, version = "0.3.0"), path)
+  expect_true(verify("0.3.0"))
+  expect_error(verify("0.2.0"), "NAME_PATCH_REGISTRATION_INVALID")
+  expect_error(check(evidence = nextMinor, version = "0.4.0"), "NAME_PATCH_REGISTRATION_INVALID")
   minor$branch = charToRaw(sub(commit, strrep("c", 40L), rawToChar(minor$branch), fixed = TRUE))
   expect_error(check(evidence = minor, version = "0.2.0"), "NAME_PATCH_REGISTRATION_INVALID")
   expect_error(check(version = "0.1.2"), "NAME_PATCH_REGISTRATION_INVALID")

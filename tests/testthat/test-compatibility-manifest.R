@@ -52,12 +52,12 @@ test_that("method signatures and source defaults are exact", {
   expect_identical(expected$defaults[expected$name == "gtap"], "")
   expect_identical(
     expected$defaults[expected$name == "loadData"],
-    "inputData=<required>;engine=c(\"legacy\", \"sparse\")"
+    "inputData=<required>;engine=c(\"sparse\", \"legacy\")"
   )
   expect_identical(
     expected$defaults[expected$name == "solveModel"],
     paste0(
-      "iter=3;steps=c(1, 3);engine=c(\"legacy\", \"sparse\");",
+      "iter=3;steps=c(1, 3);engine=NULL;",
       "postsim=TRUE;diagnostics=FALSE;",
       "output=c(\"full\", \"compact\");variables=NULL;dimensions=NULL;",
       "backend=\"Matrix\";reduction=c(\"auto\", \"off\", \"on\");",

@@ -778,6 +778,25 @@ function publicFixture(directory) {
   return { base, parent: git(base, ["rev-parse", "HEAD"]) };
 }
 
+test("an untagged parent requires a qualified packet and a pinned checkout", () => {
+  candidateFixture(({ directory, repository, output }) => {
+    const { base } = publicFixture(directory);
+    fs.writeFileSync(path.join(base, "DESCRIPTION"), "Package: GEModelR\nVersion: 0.0.10\n");
+    git(base, ["commit", "--quiet", "-am", "public source"]);
+    const parent = git(base, ["rev-parse", "HEAD"]);
+    const prior = path.join(directory, "unqualified");
+    assert.equal(prepare(repository, prior).status, 0);
+    assert.equal(prepare(repository, output).status, 0);
+    const stage = (...extra) => run(repository, ["stage-public-source", "--packet", output, ...extra]);
+    const args = ["--public-base", base, "--public-parent", parent];
+    assert.match(stage(...args).stderr, /INVALID_PUBLIC_TAG/);
+    assert.match(stage("--prior-packet", prior).stderr, /INVALID_PUBLIC_PARENT/);
+    assert.match(stage(...args, "--prior-packet", prior).stderr, /PUBLICATION_NOT_READY/);
+    assert.equal(run(repository, ["verify", "--packet", output]).status, 0);
+    assert.equal(git(base, ["rev-parse", "HEAD"]), parent);
+  });
+});
+
 test("a repeat snapshot appends to the pinned public tip with its annotated tags intact", () => {
   candidateFixture(({ directory, repository, output }) => {
     const { base, parent } = publicFixture(directory);

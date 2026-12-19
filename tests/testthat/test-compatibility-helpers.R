@@ -103,10 +103,13 @@ test_that("character equality can require exact encoding metadata", {
 
 test_that("omitted defaults match their explicit compatibility values", {
   expect_true(compatibilityDefaultEquivalent(
-    "loadData", "engine", "legacy"
+    "loadData", "engine", "sparse"
   ))
   expect_true(compatibilityDefaultEquivalent(
-    "solveModel", "engine", "legacy"
+    "estimateMemory", "engine", NULL
+  ))
+  expect_true(compatibilityDefaultEquivalent(
+    "solveModel", "engine", NULL
   ))
   expect_true(compatibilityDefaultEquivalent(
     "solveModel", "backend", "Matrix"

@@ -96,10 +96,13 @@ runInstalledReleaseSmoke = function() {
   model = GEModelR::GEModel$new()
   model$loadTablo(tabloPath)
   model$setClosure("tax")
-  model$loadData(inputData, engine = "sparse")
+  model$loadData(inputData)
   model$setShocks(setNames(4, 'tax["south"]'))
-  model$solveModel(iter = 1, steps = 1, engine = "sparse", postsim = FALSE,
-    diagnostics = TRUE, output = "full", backend = "Matrix", reduction = "off")
+  model$solveModel(iter = 1, steps = 1, postsim = FALSE, diagnostics = TRUE)
+  if (!identical(model$loadedEngine, "sparse") ||
+      !identical(model$lastDiagnostics$solver_backend, "Matrix")) {
+    releaseSmokeStop("DEFAULT_SOLVER_MISMATCH")
+  }
   solution = unname(model$solution)
   if (!is.numeric(solution) || length(solution) != 3L || any(!is.finite(solution)) ||
       max(abs(solution - c(0, 6, 0))) > 1e-12) releaseSmokeStop("NUMERICAL_SMOKE_MISMATCH")

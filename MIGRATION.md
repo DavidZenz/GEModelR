@@ -157,10 +157,21 @@ and human approval.
 
 ## Compatibility boundary
 
-The `GEModel` class name, public methods, method signatures, broad namespace,
-legacy engine default, Matrix backend default, solver algorithms, numerical
-defaults, and tolerances remain unchanged by this documentation migration.
-API narrowing belongs to a later phase.
+### Upgrading from 0.2.0 to 0.3.0
+
+New calls to `loadData(inputs)` use sparse execution. If your script relied
+on legacy behavior, change that call to `loadData(inputs, engine = "legacy")`.
+This includes scripts that expect preallocated `variableValues` arrays or
+infer the closure from shocks. For sparse execution, set the closure explicitly
+and supply labeled shocks with `setShocks()`.
+
+`solveModel()` and `estimateMemory()` use the loaded engine. An explicitly
+different engine still raises an error. Load the data again to change engines
+and reapply coordinate swaps. The sparse backend remains Matrix.
+
+`loadState()` retains the stored engine. Version 0.3.0 reads 0.2.0 checkpoints
+with and without swaps and schema 1 checkpoints from 0.1.0 and 0.1.1. Keep
+original files when saving upgraded checkpoints for use with older readers.
 
 This migration does not create a compatibility package, rewrite historical
 Phase 2 or benchmark evidence, edit lockfiles directly, create GitHub Pages, or

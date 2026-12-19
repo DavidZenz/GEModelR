@@ -200,3 +200,14 @@ test_that("loadTablo shares parsed statements and keeps the sparse fallback", {
   expect_identical(m$tabloStatements, n$tabloStatements)
   expect_identical(m$sparseSpec, n$sparseSpec)
 })
+
+test_that("a structured estimate explains when a model has no matching blocks", {
+  model = make_three_region_model()
+  estimate = model$estimateMemory()
+  for (backend in c("StructuredSchur", "StructuredSchurFGMRES")) {
+    expect_no_warning(expect_error(
+      model$estimateMemory(backend = backend), "No matching structured.*Matrix"
+    ))
+  }
+  expect_identical(model$estimateMemory(), estimate)
+})

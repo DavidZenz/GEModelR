@@ -10,7 +10,7 @@ vignette: >
   %\VignetteEncoding{UTF-8}
 ---
 
-The sparse engine can estimate its memory needs before a solve, enforce a
+Sparse execution is the default from version 0.3.0. The sparse engine can estimate its memory needs before a solve, enforce a
 per-model memory budget, and retain additional solve diagnostics when asked.
 With `diagnostics = TRUE`, `model$lastDiagnostics$balancing` describes the
 last linear system solved by the Matrix or legacy engine. `attempted` and
@@ -33,18 +33,6 @@ knitr::opts_chunk$set(
   warning = FALSE,
   message = FALSE
 )
-helperPath = if (file.exists("helpers.R")) {
-  "helpers.R"
-} else {
-  file.path("vignettes", "helpers.R")
-}
-source(helperPath, local = knitr::knit_global())
-fixture = makeFirstSimulationFixture()
-model = GEModelR::GEModel$new()
-model$loadTablo(fixture$tabloPath)
-model$setClosure("tax")
-model$loadData(fixture$inputData, engine = "sparse")
-model$setShocks(setNames(4, 'tax["south"]'))
 ```
 
 ## Estimate before solving
@@ -54,20 +42,30 @@ post-simulation work is included. Use it as planning information for the
 model and runtime you are about to execute:
 
 ```{r estimate-memory}
-memoryEstimate = model$estimateMemory(engine = "sparse", postsim = FALSE)
+source(system.file("examples", "three-region.R", package = "GEModelR", mustWork = TRUE),
+       local = TRUE)
+fixture = makeFirstSimulationFixture()
+model = GEModelR::GEModel$new()
+model$loadTablo(fixture$tabloPath)
+model$setClosure("tax")
+model$loadData(fixture$inputData)
+model$setShocks(c('tax["south"]' = 4))
+memoryEstimate = model$estimateMemory(postsim = FALSE)
 print(memoryEstimate)
 ```
 
-The default `backend = "Matrix"` describes generic sparse storage. For a
-structured GTAP model, use the same backend and `postsim` setting as your
-planned solve. The estimate constructs the partition and uses the same
-calculation as the budget check before assembly.
+The three-region model uses the general `Matrix` backend. For a GTAP model
+with a supported block structure, use the same backend and `postsim` setting
+as your planned solve. Call the following function with that loaded model.
+The estimate constructs the partition and uses the same calculation as the
+budget check before assembly.
 
-```{r structured-estimate, eval=FALSE}
-plan = model$estimateMemory("sparse", postsim = FALSE,
-                            backend = "StructuredSchurFGMRES")
-plan$estimated_peak_bytes / 1024^3
-plan$estimated_schur_bytes
+```{r structured-estimate}
+estimateGTAP = function(gtapModel) {
+  plan = gtapModel$estimateMemory(postsim = FALSE, backend = "StructuredSchurFGMRES")
+  list(peakGiB = plan$estimated_peak_bytes / 1024^3,
+       schurBytes = plan$estimated_schur_bytes)
+}
 ```
 
 The structured estimate includes dense regional and global matrices and
@@ -101,7 +99,6 @@ allocation and capability evidence, detailed cleanup, and memory estimates.
 model$solveModel(
   iter = 1,
   steps = 1,
-  engine = "sparse",
   backend = "Matrix",
   postsim = FALSE,
   output = "compact",

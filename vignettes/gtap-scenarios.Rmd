@@ -17,6 +17,22 @@ a small aggregation with commodities including `chm` and regions including
 `gtapparm`, in the form accepted by `loadData()`. Supply your own files.
 The package does not distribute GTAP data.
 
+## Prepare the input list
+
+Set `GEMODELR_GTAP_V7_TAB` to the path of your model. If you already have
+the three lists of named headers, combine them as follows. Keep the labels
+and ordering supplied by your aggregation.
+
+```{r inputs, eval=FALSE}
+db = list(gtapsets = gtapsets, gtapdata = gtapdata, gtapparm = gtapparm)
+```
+
+For example, with the optional HARr reader you can create each list with
+`gtapsets = HARr::read_har(sets_path)`, `gtapdata = HARr::read_har(data_path)`
+and `gtapparm = HARr::read_har(parameters_path)` using your own file paths.
+Check that the header labels match the model before loading. See the final
+section for details on one-dimensional headers.
+
 ## Start with the accounts
 
 ```{r setup, eval=FALSE}
@@ -55,8 +71,9 @@ out = g$collectResults()
 out$qxs["chm", "chn", "pol"]
 out$ev["pol"]
 out$walraslack
-g$checkBalance()
-g$checkReplay(plan)$comparisons
+first = g$checkReplay(plan)
+first$comparisons
+first$accounts
 ```
 
 Preflight combines equivalent coordinates. Removing a duty that is already
@@ -70,6 +87,33 @@ named vectors, so you can inspect them before applying them. A vector
 of origins or destinations selects all combinations. A zero-flow cell has
 no observed tariff power and must be excluded. A one-step solve illustrates
 the mechanism. Check convergence with additional steps for policy work.
+
+## Check the updated tariff before exporting
+
+A balanced database can still miss the requested duty. For example, on a
+synthetic three-region model, the one-step change was 5.628901 percentage
+points instead of five. Reload the original data for each attempt, reuse the
+same shock and watch the gap shrink. Stop if the tariff or accounts fail.
+
+```{r refine, eval=FALSE}
+for (steps in list(c(1, 3), c(2, 4, 6), c(4, 8, 12))) {
+  model$setShocks(NULL)
+  model$loadData(db, engine = "sparse")
+  model$setShocks(shock)
+  model$solveModel(engine = "sparse", iter = 3, steps = steps)
+  replay = g$checkReplay(plan)
+  print(replay$comparisons)
+}
+if (!replay$passed) {
+  print(replay$accounts)
+  stop("Inspect the data and refine the integration before exporting")
+}
+out = g$collectResults()
+```
+
+On that synthetic model the last attempt gave 4.999998 percentage points
+and all seven accounts passed. Other data may require different steps.
+Also check the stability of the outcomes you intend to report.
 
 ## Save updated inputs or run another scenario
 
