@@ -69,12 +69,24 @@
 #'     that set each selected tariff power to one.}
 #'   \item{\code{g$checkBalance(atol = 1e-6, rtol = 1e-6)}}{Return one row
 #'     per accounting identity with residual maxima, the coordinate with
-#'     greatest tolerance excess and a pass flag. Each cell has tolerance
-#'     \code{atol + rtol * max(abs(lhs), abs(rhs))}.}
-#'   \item{\code{g$checkScenario(shocks)}}{On fresh data, check baseline
-#'     accounts, exogeneity, positive bilateral flows and the count of active
-#'     shocks after combining aliases. Returns \code{passed = FALSE} for a
-#'     no-op. Keep this result for a forward replay.}
+#'     greatest tolerance excess, the number of failed cells and a pass flag.
+#'     Each cell has tolerance \code{atol + rtol * max(abs(lhs), abs(rhs))}.}
+#'   \item{\code{g$checkScenario(shocks, strict = FALSE)}}{On fresh data, check
+#'     the accounts, exogeneity, trade flows, tariff powers and active shocks
+#'     after combining aliases. No active shocks means \code{passed = FALSE}.
+#'     The \code{freight} table lists all CIF discrepancies beyond tolerance
+#'     and marks routes with active \code{tms} or \code{qxs} shocks.
+#'     With \code{strict = TRUE}, a failed report raises a
+#'     \code{GEModelR_validation_error} with the report in \code{e$report}.
+#'     Keep a passing result for forward replay.}
+#'   \item{\code{g$reconcileFreight()}}{On fresh data, return a copy of the
+#'     input \code{database}, a table of route \code{changes} and the resulting
+#'     \code{accounts}. For each failed CIF cell, allocate CIF minus FOB
+#'     in proportion to the original transport modes. Requires positive
+#'     current and target freight on those routes and all seven accounts to
+#'     pass afterwards. The loaded model and source files stay unchanged.
+#'     Reload the returned database with \code{loadData()} and repeat
+#'     \code{checkScenario()} before solving.}
 #'   \item{\code{g$screenClosure(instruments, targets, fixed = NULL, backend = "Matrix",
 #'     relativeCutoff = 1e-10, relativeTolerance = 1e-7)}}{On the unswapped
 #'     baseline, supply exogenous names, equally many named endogenous targets

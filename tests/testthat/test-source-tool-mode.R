@@ -7,6 +7,18 @@ sourceModeTool = function() {
   tool
 }
 
+test_that("the installed C++ sources match the compiled implementation", {
+  sourceModeTool()
+  root = testthat::test_path("..", "..")
+  for (name in c("sparse-elimination.cpp", "tablo-sparse-lu.h")) {
+    paths = file.path(root, c("src", "inst/cpp"), name)
+    expect_true(all(file.exists(paths)), info = name)
+    # Git may normalize line endings on checkout. Compare each line of code.
+    code = lapply(paths, readLines, warn = FALSE)
+    expect_identical(code[[1L]], code[[2L]], info = name)
+  }
+})
+
 test_that("public source checks cannot bypass private evidence or history", {
   tool = sourceModeTool()
   root = tempfile("source-mode-")
@@ -40,6 +52,8 @@ test_that("public source checks cannot bypass private evidence or history", {
 })
 
 test_that("the archive excludes provenance tests that require development history", {
+  # R CMD check . copies tests into a directory without source tooling.
+  sourceModeTool()
   root = testthat::test_path("..", "..")
   path = file.path(root, "tests", "testthat", "test-provenance-inventory.R")
   expect_true(file.exists(path))

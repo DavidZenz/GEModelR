@@ -72,13 +72,16 @@ static void tablo_layout(const Rcpp::IntegerVector &row_group,
   }
 }
 
-static bool tablo_factor(std::vector<double> &factor, int size,
-                         std::vector<int> &pivot, double tolerance) {
+enum class TabloPivotStatus { ok, weak, invalid };
+
+static TabloPivotStatus tablo_factor(std::vector<double> &factor, int size,
+                                     std::vector<int> &pivot, double tolerance) {
   double scale = 0.0;
   for (double value : factor) {
-    if (!std::isfinite(value)) return false;
+    if (!std::isfinite(value)) return TabloPivotStatus::invalid;
     scale = std::max(scale, std::abs(value));
   }
+  TabloPivotStatus status = TabloPivotStatus::ok;
   pivot.assign(size, 0);
   for (int k = 0; k < size; ++k) {
     int best = k;
@@ -90,8 +93,11 @@ static bool tablo_factor(std::vector<double> &factor, int size,
         best_value = candidate;
       }
     }
-    if (!std::isfinite(best_value) || best_value == 0.0 ||
-        best_value / scale <= tolerance) return false;
+    if (!std::isfinite(best_value) || best_value == 0.0) {
+      return TabloPivotStatus::invalid;
+    }
+    // Finish the factorization so a later exact zero precludes a retry.
+    if (best_value / scale <= tolerance) status = TabloPivotStatus::weak;
     pivot[k] = best;
     if (best != k) {
       for (int column = 0; column < size; ++column) {
@@ -109,7 +115,7 @@ static bool tablo_factor(std::vector<double> &factor, int size,
       }
     }
   }
-  return true;
+  return status;
 }
 
 static void tablo_solve(const std::vector<double> &factor,
@@ -132,6 +138,53 @@ static void tablo_solve(const std::vector<double> &factor,
     value[k] = result / factor[static_cast<std::size_t>(k) * size + k];
   }
 }
+
+// A local block can mix percentage changes with contributions in money
+// units. Keep the same choice of factor and scales for every Schur product,
+// the local right-hand side and back substitution. Reuse storage per group.
+struct TabloLocalFactor {
+  std::vector<double> lu, rows, columns;
+  std::vector<int> pivot;
+
+  bool prepare(const std::vector<double> &block, int n, double tolerance) {
+    rows.clear();
+    columns.clear();
+    lu = block;
+    TabloPivotStatus status = tablo_factor(lu, n, pivot, tolerance);
+    if (status != TabloPivotStatus::weak) return status == TabloPivotStatus::ok;
+
+    rows.assign(n, 0.0);
+    columns.assign(n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      std::size_t offset = static_cast<std::size_t>(i) * n;
+      for (int j = 0; j < n; ++j) rows[i] += std::abs(block[offset + j]);
+      rows[i] = 1.0 / rows[i];
+      if (!std::isfinite(rows[i]) || rows[i] <= 0.0) return false;
+      for (int j = 0; j < n; ++j) {
+        lu[offset + j] = rows[i] * block[offset + j];
+        columns[j] += std::abs(lu[offset + j]);
+      }
+    }
+    for (double &column : columns) {
+      column = 1.0 / column;
+      if (!std::isfinite(column) || column <= 0.0) return false;
+    }
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        std::size_t k = static_cast<std::size_t>(i) * n + j;
+        lu[k] *= columns[j];
+        if (block[k] != 0.0 && lu[k] == 0.0) return false;
+      }
+    }
+    return tablo_factor(lu, n, pivot, tolerance) == TabloPivotStatus::ok;
+  }
+
+  void solve(std::vector<double> &rhs) const {
+    for (std::size_t i = 0; i < rows.size(); ++i) rhs[i] *= rows[i];
+    tablo_solve(lu, pivot, static_cast<int>(pivot.size()), rhs);
+    for (std::size_t j = 0; j < columns.size(); ++j) rhs[j] *= columns[j];
+  }
+};
 
 static bool tablo_edge_less(const TabloEdge &left, const TabloEdge &right) {
   if (left.group != right.group) return left.group < right.group;
@@ -317,9 +370,10 @@ Rcpp::List GEModelR_eliminate_blocks(SEXP matrix_sexp, Rcpp::NumericVector rhs,
   }
   int max_block = 0;
   int singular_count = 0;
+  int equilibrated_groups = 0;
   std::vector<int> singular_groups;
   std::vector<double> factor, local_value;
-  std::vector<int> pivot;
+  TabloLocalFactor local;
   for (int group = 0; group < n_groups; ++group) {
     int size = row_size[group];
     max_block = std::max(max_block, size);
@@ -335,11 +389,12 @@ Rcpp::List GEModelR_eliminate_blocks(SEXP matrix_sexp, Rcpp::NumericVector rhs,
         }
       }
     }
-    if (!tablo_factor(factor, size, pivot, pivot_tolerance)) {
+    if (!local.prepare(factor, size, pivot_tolerance)) {
       ++singular_count;
       singular_groups.push_back(group);
       continue;
     }
+    if (!local.rows.empty()) ++equilibrated_groups;
     std::size_t lf = tablo_edge_begin(left, group);
     std::size_t le = tablo_edge_end(left, group);
     std::size_t rf = tablo_edge_begin(right, group);
@@ -351,7 +406,7 @@ Rcpp::List GEModelR_eliminate_blocks(SEXP matrix_sexp, Rcpp::NumericVector rhs,
         local_value[right[right_pos].local] += right[right_pos].value;
         ++right_pos;
       }
-      tablo_solve(factor, pivot, size, local_value);
+      local.solve(local_value);
       for (std::size_t left_pos = lf; left_pos < le;) {
         int external_row = left[left_pos].external;
         std::size_t row_end = left_pos + 1;
@@ -367,7 +422,7 @@ Rcpp::List GEModelR_eliminate_blocks(SEXP matrix_sexp, Rcpp::NumericVector rhs,
       int row = row_members[member];
       local_value[row_local[row]] = rhs[row];
     }
-    tablo_solve(factor, pivot, size, local_value);
+    local.solve(local_value);
     for (std::size_t left_pos = lf; left_pos < le;) {
       int external_row = left[left_pos].external;
       std::size_t row_end = left_pos + 1;
@@ -392,6 +447,7 @@ Rcpp::List GEModelR_eliminate_blocks(SEXP matrix_sexp, Rcpp::NumericVector rhs,
   Rcpp::S4 reduced_matrix = tablo_sparse_matrix(triplets, kept_rows, kept_rows);
   return Rcpp::List::create(
     Rcpp::_["ok"] = true,
+    Rcpp::_["equilibrated_groups"] = equilibrated_groups,
     Rcpp::_["A"] = reduced_matrix,
     Rcpp::_["rhs"] = reduced_rhs,
     Rcpp::_["kept_dimension"] = kept_rows,
@@ -456,7 +512,7 @@ Rcpp::NumericVector GEModelR_reconstruct_blocks(
     }
   }
   std::vector<double> factor, local_value;
-  std::vector<int> pivot;
+  TabloLocalFactor local;
   for (int group = 0; group < n_groups; ++group) {
     int size = row_size[group];
     factor.assign(static_cast<std::size_t>(size) * size, 0.0);
@@ -473,7 +529,7 @@ Rcpp::NumericVector GEModelR_reconstruct_blocks(
         }
       }
     }
-    if (!tablo_factor(factor, size, pivot, pivot_tolerance)) {
+    if (!local.prepare(factor, size, pivot_tolerance)) {
       Rcpp::stop("an eliminated block is singular during reconstruction");
     }
     local_value.assign(size, 0.0);
@@ -482,7 +538,7 @@ Rcpp::NumericVector GEModelR_reconstruct_blocks(
       int row = row_members[member];
       local_value[row_local[row]] = local_rhs[row];
     }
-    tablo_solve(factor, pivot, size, local_value);
+    local.solve(local_value);
     for (int member = column_offsets[group];
          member < column_offsets[group + 1]; ++member) {
       int column = column_members[member];

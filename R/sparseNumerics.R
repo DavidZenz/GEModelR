@@ -83,18 +83,65 @@ sparse_compound_rows = function(value) {
   result
 }
 
-# Schur and BTF blocks are already scaled by their respective builders.
-# Never pass a suspect factor on to a native solve or the zero-RHS shortcut.
-.checked_block_lu = function(block, order) {
-  factor = Matrix::lu(Matrix::drop0(block), order = order)
+# Form B = Dr A Dc. Compute column norms *after* scaling the rows. Using
+# both norms of A would count a large coefficient twice, potentially
+# creating a weak pivot even in a diagonal matrix. Clear cached factors
+# before changing any numeric values.
+.sparse_equilibrate = function(A, row_scale = NULL, column_scale = NULL) {
+  scale_vector = function(value, norms, n, axis) {
+    if (is.null(value)) value = 1 / norms
+    value = as.numeric(value)
+    if (length(value) != n || any(!is.finite(value)) || any(value <= 0)) {
+      stop(sprintf("Invalid %s scale in sparse block", axis), call. = FALSE)
+    }
+    value
+  }
+  B = Matrix::drop0(A)
+  B@factors = list()
+  row_scale = scale_vector(row_scale, Matrix::rowSums(abs(B)), nrow(B), "row")
+  B@x = B@x * row_scale[B@i + 1L]
+  column_scale = scale_vector(column_scale, Matrix::colSums(abs(B)), ncol(B), "column")
+  B@x = B@x * rep.int(column_scale, diff(B@p))
+  if (any(!is.finite(B@x)) || any(B@x == 0)) {
+    stop("Sparse equilibration lost a coefficient", call. = FALSE)
+  }
+  list(matrix = B, row_scale = row_scale, column_scale = column_scale)
+}
+
+# Schur builders scale their inputs. BTF also sees blocks in the original
+# units. Only a finite, nonzero weak pivot is eligible for a BTF retry.
+.checked_block_lu = function(block, order, details = FALSE) {
+  limit = 1e-12
+  # drop0 can return its input and Matrix caches the LU on that object.
+  # A separate factors slot lets a rejected LU die with this call.
+  block = Matrix::drop0(block)
+  block@factors = list()
+  magnitude = Matrix::norm(block, type = "M")
+  if (!is.finite(magnitude)) stop("Invalid block scale", call. = FALSE)
+  factor = Matrix::lu(block, order = order)
   pivots = abs(Matrix::diag(factor@U, names = FALSE))
-  scale = max(pivots, abs(block@x))
-  if (!length(pivots) || !is.finite(scale) || scale == 0 ||
-      min(pivots) / scale < 1e-12) {
+  if (!length(pivots) || length(pivots) != nrow(block) ||
+      any(!is.finite(pivots)) || any(pivots == 0)) {
     stop("Singular or ill-conditioned block. Check closure rank and units.",
          call. = FALSE)
   }
-  factor
+  scale = max(max(pivots), magnitude)
+  k = which.min(pivots)
+  relative = pivots[[k]] / scale
+  if (relative >= limit && !details) return(factor)
+  pivot = list(
+    index = k, magnitude = pivots[[k]], scale = scale, relative = relative,
+    threshold = limit,
+    row = if (length(factor@p)) factor@p[[k]] + 1L else k,
+    column = if (length(factor@q)) factor@q[[k]] + 1L else k
+  )
+  if (relative < limit) {
+    stop(errorCondition(
+      "Singular or ill-conditioned block. Check closure rank and units.",
+      pivot = pivot, class = "GEModelR_weak_block_pivot"
+    ))
+  }
+  list(factor = factor, pivot = pivot)
 }
 
 # Keep only scalar evidence from the most recent linear system. The mutable

@@ -11,10 +11,10 @@ and developed its sparse and native solvers. The reviewed public-domain/CC0
 [tabloToR baseline](https://github.com/mivanic/tabloToR/tree/7e063c65a19713857ed13023f8b77dad45b15c90)
 was written by Maros Ivanic. See the [dependency license audit](inst/compatibility/DEPENDENCY-LICENSE-AUDIT.md).
 
-**Version guide.** The [0.2.0 source](https://github.com/DavidZenz/GEModelR/commit/6514008dc387504f73d0684ee87d8d12e570f608)
-includes indexed closure swaps and the GTAP helpers. GEModelR 0.3.0 makes
-sparse execution the default. Read the [migration guide](MIGRATION.md)
-before upgrading a legacy workflow.
+**GEModelR 0.4.0** adds [GTAP freight checks and automatic solver retries](#gtap-checks-and-solver-retries).
+Sparse execution remains the default introduced in 0.3.0. Read the
+[migration guide](MIGRATION.md) for checkpoint compatibility and advice
+on upgrading a legacy workflow.
 
 ## Install
 
@@ -42,7 +42,7 @@ remotes::install_github("DavidZenz/GEModelR", ref = "main", build_vignettes = TR
 packageVersion("GEModelR")
 ```
 
-To install from a local 0.3.0 checkout, run
+To install from a local checkout, run
 `remotes::install_local(".", build_vignettes = TRUE)` from the package root.
 Restart R after upgrading a loaded package.
 
@@ -59,8 +59,8 @@ for compatibility details.
 
 ## Start here
 
-With 0.3.0, try a three-region simulation using the example that ships with
-the package. A tax shock of four in the south produces a response of six.
+Try a three-region simulation using the example that ships with the
+package. A tax shock of four in the south produces a response of six.
 
 ```r
 source(system.file("examples", "three-region.R", package = "GEModelR", mustWork = TRUE))
@@ -130,6 +130,32 @@ documentation workflow builds and scans the site artifact without publishing
 it. Until deployment, use the installed vignettes or open the guide files above
 in the repository. GTAP input files and full-scale model results are not
 included with the package.
+
+## GTAP checks and solver retries
+
+With a freshly loaded GTAP v7 model, a closure and a named shock vector,
+use `strict = TRUE` to stop before solving if an account fails.
+
+```r
+g = model$gtap()
+plan = g$checkScenario(shocks, strict = TRUE)
+model$setShocks(plan$shocks)
+```
+
+If the check fails, call `report = g$checkScenario(shocks)` to inspect
+`report$accounts` and `report$freight`. The freight table lists routes
+where CIF differs from FOB plus freight beyond tolerance and marks those
+with active trade shocks. If the data justify keeping CIF and FOB fixed,
+`g$reconcileFreight()` returns a copy of the inputs with freight allocated
+in the original mode shares on those routes. The adjustment is optional.
+[Reload and recheck the selected inputs](vignettes/gtap-scenarios.Rmd)
+before solving.
+
+The structured solvers automatically retry a weak, nonzero pivot in a
+block triangular factorization (BTF) after scaling that block's rows and
+columns. The pivot threshold stays the same and the solver checks the
+residual against the original equations. The [diagnostics guide](vignettes/diagnostics-memory-budgeting.Rmd)
+shows how to inspect the retry and the affected equation and variable.
 
 ## Citation and support
 

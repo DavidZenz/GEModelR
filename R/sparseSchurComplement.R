@@ -113,17 +113,6 @@ sparse_external_block_partition = function(index, state) {
   )
 }
 
-sparse_scale_dgCMatrix = function(A, row_scale, column_scale) {
-  scaled = Matrix::drop0(A)
-  entry_rows = scaled@i + 1L
-  entry_columns = rep.int(seq_len(ncol(scaled)), diff(scaled@p))
-  if (length(scaled@x)) {
-    scaled@x = scaled@x * row_scale[entry_rows] *
-      column_scale[entry_columns]
-  }
-  scaled
-}
-
 sparse_dense_factor = function(block, order = 3L, name = "block") {
   if (!length(block) || any(!is.finite(block))) {
     stop(sprintf("%s contains no finite coefficients", name), call. = FALSE)
@@ -157,7 +146,45 @@ sparse_dense_factor = function(block, order = 3L, name = "block") {
   factor
 }
 
+# The Schur update D - C A^{-1} B can change the relative magnitudes
+# again, even if the original sparse matrix was equilibrated. Scale each
+# newly formed dense preconditioner block in its own coordinates.
+.schur_dense_factor = function(block, name, factorize, ...) {
+  block = as.matrix(block)
+  rows = 1 / rowSums(abs(block))
+  scaled = rows * block
+  columns = 1 / colSums(abs(scaled))
+  if (any(!is.finite(rows)) || any(rows <= 0) ||
+      any(!is.finite(columns)) || any(columns <= 0)) {
+    stop(sprintf("Singular or invalid %s", name), call. = FALSE)
+  }
+  scaled = scaled * rep(columns, each = nrow(block))
+  if (any(!is.finite(scaled)) || any(scaled == 0 & block != 0)) {
+    stop(sprintf("Equilibration lost a coefficient in %s", name), call. = FALSE)
+  }
+  structure(list(factor = factorize(scaled, name = name, ...),
+                 rows = rows, columns = columns),
+            class = "GEModelR_scaled_dense_factor")
+}
+
 sparse_exact_schur_solve_factor = function(factor, rhs, name = "block") {
+  if (!inherits(factor, "GEModelR_scaled_dense_factor")) {
+    return(.schur_factor_solve(factor, rhs, name))
+  }
+  if (NROW(rhs) != length(factor$rows)) {
+    stop(sprintf("Incompatible right-hand side for %s", name), call. = FALSE)
+  }
+  # Apply the scales exactly once, outside the R/native dispatch.
+  result = .schur_factor_solve(factor$factor, rhs * factor$rows, name) *
+    factor$columns
+  if (any(!is.finite(result))) {
+    stop(sprintf("Factor solve returned non-finite values for %s", name),
+         call. = FALSE)
+  }
+  result
+}
+
+.schur_factor_solve = function(factor, rhs, name) {
   result = tryCatch(
     if (inherits(factor, "GEModelR_dense_qr_factor")) {
       qr.coef(factor[["qr"]], rhs)
@@ -271,20 +298,6 @@ sparse_exact_schur_build = function(
       is.na(panel_size) || panel_size < 1L) {
     stop("Invalid Schur factorization or batching controls", call. = FALSE)
   }
-  if (is.null(row_scale)) {
-    row_scale = 1 / pmax(as.numeric(Matrix::rowSums(abs(A))), 1e-12)
-  }
-  if (is.null(column_scale)) {
-    column_scale = 1 / pmax(as.numeric(Matrix::colSums(abs(A))), 1e-12)
-  }
-  row_scale = as.numeric(row_scale)
-  column_scale = as.numeric(column_scale)
-  if (length(row_scale) != n || length(column_scale) != n ||
-      any(!is.finite(row_scale)) || any(!is.finite(column_scale)) ||
-      any(row_scale <= 0) || any(column_scale <= 0)) {
-    stop("Schur row and column scales must be positive finite vectors",
-         call. = FALSE)
-  }
 
   local_ids = seq.int(0L, local_count - 1L)
   region_ids = seq.int(local_count, local_count + region_count - 1L)
@@ -309,7 +322,10 @@ sparse_exact_schur_build = function(
          call. = FALSE)
   }
 
-  scaled = sparse_scale_dgCMatrix(A, row_scale, column_scale)
+  scaled = .sparse_equilibrate(A, row_scale, column_scale)
+  row_scale = scaled$row_scale
+  column_scale = scaled$column_scale
+  scaled = scaled$matrix
   local_factors = vector("list", local_count)
   for (id in seq_len(local_count)) {
     block = scaled[local_rows[[id]], local_columns[[id]], drop = FALSE]
@@ -465,10 +481,11 @@ sparse_exact_schur_build = function(
   }
 
   for (region_id in seq_len(region_count)) {
-    block = regional_blocks[[region_id]]
-    regional_factors[[region_id]] = sparse_dense_factor(
-      block, order = lu_order, name = sprintf("regional Schur block %s", region_id)
+    regional_factors[[region_id]] = .schur_dense_factor(
+      regional_blocks[[region_id]], sprintf("regional Schur block %s", region_id),
+      sparse_dense_factor, order = lu_order
     )
+    regional_blocks[region_id] = list(NULL)
   }
   global_correction = global_global
   regional_transfers = vector("list", region_count)
@@ -481,8 +498,9 @@ sparse_exact_schur_build = function(
     global_correction = global_correction -
       global_region[[region_id]] %*% regional_to_global
   }
-  global_factor = sparse_dense_factor(
-    global_correction, order = lu_order, name = "global Schur arrowhead block"
+  global_factor = .schur_dense_factor(
+    global_correction, "global Schur arrowhead block",
+    sparse_dense_factor, order = lu_order
   )
 
   rhs_scaled = if (is.null(rhs)) NULL else rhs * row_scale
@@ -666,7 +684,7 @@ sparse_exact_schur_solve = function(
     global_group = local_count + region_count, lu_order = 3L,
     region_batch_size = 8L, panel_size = 64L, restart = 80L,
     max_iterations = 500L, tolerance = 2e-7,
-    true_residual_frequency = 1L, iteration_tolerance = tolerance) {
+    true_residual_frequency = 1L, iteration_tolerance = tolerance, btf = NULL) {
   .identity_guard_old_options(
     "tabloToR.sparse.schur_refinement_iterations"
   )
@@ -678,7 +696,7 @@ sparse_exact_schur_solve = function(
   # A consistent right-hand side can converge even when the solution is
   # undetermined. Check the sparse system by block before building the Schur
   # workspace, without forming a dense Schur complement for the rank check.
-  sparse_btf_solve(A, rhs = NULL, lu_order = lu_order)
+  sparse_btf_solve(A, rhs = NULL, lu_order = lu_order, evidence = btf)
   system = sparse_exact_schur_build(
     A, row_group, column_group, local_count, region_count, global_group,
     rhs = rhs, lu_order = lu_order, region_batch_size = region_batch_size,

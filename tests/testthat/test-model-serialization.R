@@ -48,7 +48,7 @@ test_that("saveState writes exact current GEModelR package lineage", {
     payload$package_lineage,
     list(
       name = "GEModelR",
-      version = "0.3.0",
+      version = "0.4.0",
       source_fingerprint = unname(registry$`Source-Fingerprint`)
     )
   )

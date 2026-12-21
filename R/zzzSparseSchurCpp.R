@@ -401,8 +401,8 @@ sparse_set_closure_state = function(model, exogenous_variables) {
   invisible(cleanup_status)
 }
 
-.sparse_exact_schur_solve_factor_reference = sparse_exact_schur_solve_factor
-sparse_exact_schur_solve_factor = function(factor, rhs, name = "block") {
+.sparse_exact_schur_solve_factor_reference = .schur_factor_solve
+.schur_factor_solve = function(factor, rhs, name) {
   if (inherits(factor, "GEModelR_dense_lu")) {
     result = tryCatch(
       .GEModelR_dense_lu_solve(factor, rhs),
@@ -489,20 +489,6 @@ sparse_exact_schur_solve_factor = function(factor, rhs, name = "block") {
       is.na(panel_size) || panel_size < 1L || is.na(threads) || threads < 1L) {
     stop("Invalid native Schur controls", call. = FALSE)
   }
-  if (is.null(row_scale)) {
-    row_scale = 1 / pmax(as.numeric(Matrix::rowSums(abs(A))), 1e-12)
-  }
-  if (is.null(column_scale)) {
-    column_scale = 1 / pmax(as.numeric(Matrix::colSums(abs(A))), 1e-12)
-  }
-  row_scale = as.numeric(row_scale)
-  column_scale = as.numeric(column_scale)
-  if (length(row_scale) != n || length(column_scale) != n ||
-      any(!is.finite(row_scale)) || any(!is.finite(column_scale)) ||
-      any(row_scale <= 0) || any(column_scale <= 0)) {
-    stop("Schur row and column scales must be positive finite vectors",
-         call. = FALSE)
-  }
   structure = .sparse_cpp_pattern_entry(
     A, partition$row_group, partition$column_group,
     local_count, region_count, global_group, panel_size, region_batch_size
@@ -517,7 +503,10 @@ sparse_exact_schur_solve_factor = function(factor, rhs, name = "block") {
     stop("Exact Schur partition has inconsistent external dimensions",
          call. = FALSE)
   }
-  scaled = sparse_scale_dgCMatrix(A, row_scale, column_scale)
+  scaled = .sparse_equilibrate(A, row_scale, column_scale)
+  row_scale = scaled$row_scale
+  column_scale = scaled$column_scale
+  scaled = scaled$matrix
   local_factor_start = proc.time()[[3L]]
   local_factors = lapply(seq_len(local_count), function(id) {
     block = Matrix::drop0(
@@ -576,16 +565,23 @@ sparse_exact_schur_solve_factor = function(factor, rhs, name = "block") {
     regional_blocks[batch] = result$regional
     global_region[batch] = result$global_region
     batch_diagnostics[[length(batch_diagnostics) + 1L]] = result$diagnostics
+    rm(result)
+    .sparse_schur_progress("Schur regional batch %s-%s/%s", batch_start,
+                           max(batch), region_count)
   }
   native_build_seconds = proc.time()[[3L]] - native_start
   region_global = global_result$region_global
   global_global = global_result$global_global
   regional_factor_start = proc.time()[[3L]]
-  regional_factors = lapply(seq_len(region_count), function(id) {
-    .sparse_cpp_dense_factor(
-      regional_blocks[[id]], sprintf("regional Schur block %s", id)
+  regional_factors = vector("list", region_count)
+  for (id in seq_len(region_count)) {
+    regional_factors[[id]] = .schur_dense_factor(
+      regional_blocks[[id]], sprintf("regional Schur block %s", id),
+      .sparse_cpp_dense_factor
     )
-  })
+    # Release the R copy as each native factor takes over.
+    regional_blocks[id] = list(NULL)
+  }
   regional_dense_factor_seconds = proc.time()[[3L]] - regional_factor_start
   regional_solve_start = proc.time()[[3L]]
   global_correction = global_global
@@ -601,8 +597,8 @@ sparse_exact_schur_solve_factor = function(factor, rhs, name = "block") {
   }
   regional_dense_solve_seconds = proc.time()[[3L]] - regional_solve_start
   global_factor_start = proc.time()[[3L]]
-  global_factor = .sparse_cpp_dense_factor(
-    global_correction, "global Schur arrowhead block"
+  global_factor = .schur_dense_factor(
+    global_correction, "global Schur arrowhead block", .sparse_cpp_dense_factor
   )
   global_dense_factor_seconds = proc.time()[[3L]] - global_factor_start
   rhs_scaled = if (is.null(rhs)) NULL else rhs * row_scale

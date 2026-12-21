@@ -203,8 +203,8 @@
 
   # Only reviewed earlier GEModelR formats with the exact current fingerprint.
   # Schema 2 also requires a writer that supports coordinate swaps.
-  if (identical(current$version, "0.3.0") &&
-      lineage$version %in% c("0.1.0", "0.1.1", "0.2.0")) {
+  if (identical(current$version, "0.4.0") &&
+      lineage$version %in% c("0.1.0", "0.1.1", "0.2.0", "0.3.0")) {
     prior = current
     prior$version = unname(lineage$version)
     if (identical(lineage, prior)) return(invisible("current"))

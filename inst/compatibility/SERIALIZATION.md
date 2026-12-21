@@ -48,9 +48,9 @@ allowlists against that reconstructed model. An existing receiver is not
 mutated unless every validation and reconstruction step completes.
 
 Current files must carry the exact installed package name and version plus the
-reviewed source-lineage fingerprint. GEModelR 0.3.0 reads schema 1 files
-from 0.1.0, 0.1.1 and 0.2.0 with that same fingerprint. It also reads
-schema 2 files with coordinate swaps from 0.2.0. Restoring a checkpoint
+reviewed source-lineage fingerprint. GEModelR 0.4.0 reads schema 1 files
+from 0.1.0, 0.1.1, 0.2.0 and 0.3.0 with that same fingerprint. It also reads
+schema 2 files with coordinate swaps from 0.2.0 and 0.3.0. Restoring a checkpoint
 preserves the engine, including legacy, for subsequent solves and estimates. When restoring legacy 0.1.0 files,
 an extra update iterator is discarded only if the stored levels and accepted
 data agree with the final member of its reconstructed domain. Saving again

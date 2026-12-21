@@ -81,6 +81,39 @@
   setNames(shock, labels)
 }
 
+# READ accepts flat input in storage order. Only named vectors read into
+# a single axis participate in label matching. Preserve HAR attributes.
+.gtap_restore_header = function(original, current, read) {
+  target = original
+  if (is.null(dim(target))) {
+    # Legacy updates can drop dim() but keep the one-dimensional names.
+    labelled_vector = is.null(dim(current)) && !is.null(names(current))
+    if ((length(dim(current)) == 1L || labelled_vector) && !is.null(names(target))) {
+      target = array(target, length(target), list(names(target)))
+    } else {
+      current = as.vector(current)
+    }
+  }
+  aligned = .tablo_header_values(target, current, read$target, read$file, read$header)
+  original[] = as.vector(aligned)
+  original
+}
+
+.gtap_freight_read = function(model) {
+  reads = list()
+  for (statement in model$tabloStatements) {
+    if (statement$class != "read" || isTRUE(statement$postsim)) next
+    read = .parse_header_read(statement)
+    if (identical(read$file, "gtapdata")) reads[[length(reads) + 1L]] = read
+  }
+  freight = Filter(function(x) identical(x$target, "vtmfsd"), reads)
+  if (length(freight) != 1L || length(freight[[1L]]$indices) ||
+      sum(vapply(reads, function(x) x$header == freight[[1L]]$header, logical(1))) != 1L) {
+    stop("Expected one unshared whole-header GTAPDATA READ for VTMFSD", call. = FALSE)
+  }
+  freight[[1L]]
+}
+
 .gtap_database = function(model) {
   result = model$sourceData$loaded_data
   if (!is.list(result$gtapdata)) stop("Missing gtapdata input", call. = FALSE)
@@ -99,21 +132,7 @@
     if (is.null(original) || !is.numeric(current) || any(!is.finite(current))) {
       stop("Missing or invalid GTAP coefficient ", read$target, call. = FALSE)
     }
-    # READ accepts flat input in storage order. Only named vectors read
-    # into a single axis participate in label matching.
-    target = original
-    if (is.null(dim(target))) {
-      # Legacy updates can drop dim() but keep the one-dimensional names.
-      labelled_vector = is.null(dim(current)) && !is.null(names(current))
-      if ((length(dim(current)) == 1L || labelled_vector) && !is.null(names(target))) {
-        target = array(target, length(target), list(names(target)))
-      } else {
-        current = as.vector(current)
-      }
-    }
-    aligned = .tablo_header_values(target, current, read$target, read$file, read$header)
-    original[] = as.vector(aligned)
-    result$gtapdata[[read$header]] = original
+    result$gtapdata[[read$header]] = .gtap_restore_header(original, current, read)
   }
   result
 }
@@ -134,7 +153,8 @@
       .gtap_data(model, fields)[fields]
     },
     updatedDatabase = function() .gtap_database(model),
-    checkScenario = function(shocks) .gtap_scenario(model, shocks),
+    checkScenario = function(shocks, strict = FALSE) .gtap_scenario(model, shocks, strict),
+    reconcileFreight = function() .gtap_reconcile_freight(model),
     checkReplay = function(scenario, targets = numeric(), tolerance = 1e-5) {
       .gtap_replay(model, scenario, targets, tolerance)
     },
@@ -164,8 +184,10 @@
   x
 }
 
-.gtap_scenario = function(model, shocks) {
-  accounts = .gtap_balance(model, 1e-6, 1e-6)
+.gtap_scenario = function(model, shocks, strict = FALSE) {
+  if (!is.logical(strict) || length(strict) != 1L || !is.null(dim(strict)) || is.na(strict)) {
+    stop("strict must be TRUE or FALSE", call. = FALSE)
+  }
   if (length(model$solution) || length(model$compactOutput)) {
     stop("Check the scenario on a freshly loaded baseline", call. = FALSE)
   }
@@ -175,6 +197,9 @@
   active = numeric()
   power = numeric()
   flows = logical()
+  loc = integer()
+  d = .gtap_balance_inputs(model)
+  accounts = .gtap_accounts(d)
   if (length(shocks)) {
     x = .gtap_coordinates(names(shocks), .closure_index(model))
     combined = .shock_totals(x$position, shocks)
@@ -183,7 +208,11 @@
     routes = combined$first[startsWith(names(active), "tms[") |
                               startsWith(names(active), "qxs[")]
     if (length(routes)) {
-      d = .gtap_data(model, c("vcif", "vmsb"))
+      for (field in unique(sub("\\[.*", "", x$label[routes]))) {
+        if (!identical(unname(dimnames(d[[field]])), unname(dimnames(d$vcif)))) {
+          stop("Expected GTAP trade axes for ", field, call. = FALSE)
+        }
+      }
       loc = x$local[routes]
       flows = setNames(d$vcif[loc] > 0 & d$vmsb[loc] > 0, x$label[routes])
       duty = combined$first[startsWith(names(active), "tms[")]
@@ -192,13 +221,34 @@
       if (any(active[names(power)] <= -100)) stop("Invalid tariff power", call. = FALSE)
     }
   }
-  list(passed = length(active) > 0 && all(accounts$passed) && all(flows) &&
-         all(is.finite(power) & power > 0),
-       activeCount = length(active), shocks = active, accounts = accounts,
-       positiveFlows = flows, power = power,
-       closure = model$closure, swaps = model$.closureSwaps,
-       source = model$sourceData$tablo_fingerprint,
-       baseline = model$sourceData$data_fingerprint)
+  gaps = .gtap_freight_gaps(d)
+  gaps$report$shocked = gaps$index %in% loc
+  valid_power = is.finite(power) & power > 0
+  report = list(
+    passed = length(active) > 0 && all(accounts$passed) && all(flows) && all(valid_power),
+    activeCount = length(active), shocks = active, accounts = accounts,
+    positiveFlows = flows, power = power, freight = gaps$report,
+    closure = model$closure, swaps = model$.closureSwaps,
+    source = model$sourceData$tablo_fingerprint,
+    baseline = model$sourceData$data_fingerprint
+  )
+  if (strict && !report$passed) {
+    failed = accounts[!accounts$passed, ]
+    reasons = c(
+      if (nrow(failed)) sprintf("%s (%s %s, worst at %s)", failed$identity,
+                                failed$failedCells, ifelse(failed$failedCells == 1, "cell", "cells"),
+                                failed$coordinate),
+      if (!length(active)) "no active shocks",
+      if (!all(flows)) "nonpositive trade flows",
+      if (!all(valid_power)) "invalid tariff powers"
+    )
+    .gemodelr_abort_validation(
+      paste("GTAP preflight failed.", paste(reasons, collapse = ", ")),
+      "checkScenario", "checkScenario", "Review the baseline and active shocks",
+      fields = list(report = report)
+    )
+  }
+  report
 }
 
 .gtap_replay = function(model, scenario, targets, tolerance) {

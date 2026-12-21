@@ -360,3 +360,130 @@ test_that("GTAP preflight and forward replay distinguish rate and volume gaps", 
   plan$baseline = "other"
   expect_error(g$checkReplay(plan, target), "same baseline")
 })
+
+test_that("GTAP preflight reports every CIF gap and marks only active routes", {
+  m = gtapAccountingModel()
+  g = m$gtap()
+  db = gtapShipment()
+  db$gtapdata$vtwr[, "chm", "chn", "pol"] = c(1, 0.4)
+  db$gtapdata$vtwr[, "food", "row", "chn"] = 0.25
+  # A small discrepancy within tolerance must be left alone.
+  db$gtapdata$vtwr[1L] = db$gtapdata$vtwr[1L] + 1e-8
+  m$loadData(db)
+  shocks = c("tms[chm,chn,pol]" = -2, "tms[food,row,chn]" = 1, "tms[2,3,1]" = -1)
+  plan = g$checkScenario(shocks)
+  expect_false(plan$passed)
+  expect_identical(plan$activeCount, 1L)
+  expect_equal(plan$accounts$failedCells[plan$accounts$identity == "cif"], 2L)
+  expect_identical(plan$freight$commodity, c("food", "chm"))
+  expect_identical(plan$freight$shocked, c(FALSE, TRUE))
+  expect_equal(plan$freight$currentFreight, c(0.5, 1.4))
+  expect_equal(plan$freight$requiredFreight, c(2 / 3, 7 / 6))
+  expect_equal(plan$freight$residual,
+               plan$freight$requiredFreight - plan$freight$currentFreight)
+  failure = tryCatch(g$checkScenario(shocks, strict = TRUE),
+                     GEModelR_validation_error = identity)
+  expect_s3_class(failure, "GEModelR_validation_error")
+  expect_match(conditionMessage(failure), "cif .*2 cells")
+  expect_identical(failure$report, plan)
+  expect_false(failure$accepted_numerical_state)
+  expect_length(m$solution, 0)
+  expect_length(m$explicitShocks, 0)
+  expect_error(g$checkScenario(shocks, strict = NA), "strict")
+  expect_error(g$checkScenario(shocks, strict = matrix(TRUE)), "strict")
+  expect_error(g$checkScenario(numeric(), strict = TRUE), "no active shocks")
+  m$swapClosure("tms[food,row,chn]", "qxs[food,row,chn]")
+  quota = g$checkScenario(c("qxs[food,row,chn]" = 1))
+  expect_identical(quota$freight$shocked, c(TRUE, FALSE))
+  adjusted = g$reconcileFreight()
+  expect_identical(adjusted$database$gtapdata$vtwr[1L], db$gtapdata$vtwr[1L])
+  expect_identical(adjusted$changes, plan$freight[names(adjusted$changes)])
+})
+
+test_that("freight reconciliation is explicit, reversible and safe to reload", {
+  pristine = gtapShipment()
+  # Keep a zero mode on each of two routes while preserving world totals.
+  pristine$gtapdata$vtwr[, "food", "chn", "row"] = c(0, 2 / 3)
+  pristine$gtapdata$vtwr[, "food", "row", "chn"] = c(2 / 3, 0)
+  freight = pristine$gtapdata$vtwr
+  freight[, "food", "chn", "row"] = c(0, 0.5)
+  freight[, "chm", "chn", "pol"] = 2 * freight[, "chm", "chn", "pol"]
+  for (engine in c("sparse", "legacy")) {
+    m = gtapAccountingModel()
+    g = m$gtap()
+    m$loadData(pristine, engine)
+    expect_identical(g$reconcileFreight()$database, pristine)
+    shock = g$removeTariff("chm", "chn", "pol")
+    for (header in list(freight[, 4:1, 3:1, ], as.vector(freight))) {
+      attr(header, "record") = "original"
+      db = pristine
+      db$gtapdata$vtwr = header
+      m$loadData(db, engine)
+      plan = g$checkScenario(shock)
+      adjustment = g$reconcileFreight()
+      expect_true(all(adjustment$accounts$passed))
+      expect_identical(m$sourceData$loaded_data, db)
+      expect_identical(g$checkScenario(shock), plan)
+      adjusted = adjustment$database
+      expect_identical(attributes(adjusted$gtapdata$vtwr), attributes(header))
+      restored = adjusted
+      restored$gtapdata$vtwr = header
+      expect_identical(restored, db)
+      m$loadData(adjusted, engine)
+      checked = g$checkScenario(shock, strict = TRUE)
+      expect_true(checked$passed)
+      expect_equal(nrow(checked$freight), 0L)
+      expect_identical(checked$power, plan$power)
+      expect_identical(checked$shocks, plan$shocks)
+      expect_false(identical(checked$baseline, plan$baseline))
+      expect_equal(as.numeric(m$data$vtmfsd), as.numeric(pristine$gtapdata$vtwr))
+      expect_identical(g$reconcileFreight()$database, adjusted)
+    }
+    m$setShocks(shock)
+    suppressMessages(m$solveModel(iter = 1, steps = 1, engine = engine, postsim = FALSE))
+    expect_equal(m$solution[['qxs["chm","chn","pol"]']], -unname(shock))
+    expect_error(g$reconcileFreight(), "freshly loaded")
+  }
+})
+
+test_that("freight reconciliation refuses invented shares and other imbalances", {
+  m = gtapAccountingModel()
+  g = m$gtap()
+  db = gtapShipment()
+  db$gtapdata$vtwr[, "chm", "chn", "pol"] = 0
+  m$loadData(db)
+  expect_error(g$reconcileFreight(), "positive current.*chm,chn,pol")
+  db$gtapdata$vtwr[1L] = -1
+  m$loadData(db)
+  expect_error(g$reconcileFreight(), "nonnegative")
+  db = gtapShipment()
+  db$gtapdata$vfob[1L] = db$gtapdata$vcif[1L] + 1
+  m$loadData(db)
+  expect_error(g$reconcileFreight(), "required freight")
+  db = gtapShipment()
+  db$gtapdata$vtwr[1L] = 1
+  m$loadData(db)
+  # A different mode mix can leave total freight right but margins wrong.
+  failure = tryCatch(g$reconcileFreight(), GEModelR_validation_error = identity)
+  expect_equal(failure$accounts$identity[!failure$accounts$passed], "margins")
+  expect_equal(nrow(failure$changes), 1L)
+  expect_identical(m$sourceData$loaded_data, db)
+  db$gtapdata$vmsb[1L] = 0
+  m$loadData(db)
+  expect_error(g$reconcileFreight(), "imports")
+  expect_error(g$checkScenario(c("tms[chm,chn,chn]" = 1), strict = TRUE),
+               "nonpositive trade flows")
+  expect_length(m$solution, 0)
+})
+
+test_that("GTAP freight checks detect mismatched transport data and trade axes", {
+  m = gtapAccountingModel()
+  db = gtapShipment()
+  db$gtapdata$vtwr[1L] = 1
+  m$loadData(db)
+  g = m$gtap()
+  m$sparseState$data$vtmfsd[1L] = 2
+  expect_error(g$reconcileFreight(), "does not match the loaded baseline")
+  m$sparseState$data$tms = m$sparseState$data$tms[, 3:1, ]
+  expect_error(g$checkScenario(c("tms[chm,chn,pol]" = -1)), "trade axes")
+})

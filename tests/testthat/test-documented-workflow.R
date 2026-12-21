@@ -527,16 +527,19 @@ test_that("loadData selects the engine for estimates, solves and reloads", {
   }
 })
 
-test_that("0.2.0 checkpoints retain their runtime and coordinate swaps", {
+test_that("0.2.0 and 0.3.0 checkpoints retain their runtime and coordinate swaps", {
   saved = withr::local_tempfile()
-  for (engine in c("legacy", "sparse")) {
+  cases = expand.grid(version = c("0.2.0", "0.3.0"), engine = c("legacy", "sparse"),
+                      stringsAsFactors = FALSE)
+  for (i in seq_len(nrow(cases))) {
+    engine = cases$engine[i]
     for (swapped in c(FALSE, TRUE)) {
       model = make_three_region_model(engine)
       if (swapped) model$swapClosure('tax["south"]', 'q["south"]')
       model$saveState(saved)
       payload = readRDS(saved)
       expect_identical(payload$schema_version, if (swapped) 2L else 1L)
-      payload$package_lineage$version = "0.2.0"
+      payload$package_lineage$version = cases$version[i]
       saveRDS(payload, saved, version = 3L)
       restored = GEModel$new()
       restored$loadState(saved)

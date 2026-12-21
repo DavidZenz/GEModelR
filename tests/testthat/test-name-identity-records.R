@@ -39,13 +39,13 @@ test_that("checked-in identity records match exact human-approved values", {
   version = unname(read.dcf(file.path(root, "DESCRIPTION"), fields = "Version")[1L, 1L])
   # A previous release record can be verified as history only. It must fail
   # verification for the development version until new evidence is reviewed.
-  if (version == "0.3.0" && "Patch-Release-Version: 0.2.0" %in% report) {
+  if (version == "0.4.0" && "Patch-Release-Version: 0.3.0" %in% report) {
     expect_error(tool$name_check_verify_report(
       file.path(root, "docs", "release", "NAME-CHECK.md"),
       require_review = TRUE, authorized_repository = "DavidZenz/GEModelR",
       patch_version = version
     ), "NAME_PATCH_REGISTRATION_INVALID")
-    version = "0.2.0"
+    version = "0.3.0"
   }
   expect_true(all(c(
     "Name-Evidence-Version: 3",

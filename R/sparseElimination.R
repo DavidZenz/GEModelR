@@ -50,8 +50,45 @@ sparse_elimination_sequence = function(domains, index, selected_sets, n,
   as.integer(code)
 }
 
+# GTAP's detailed contribution equations share their production, trade or
+# endowment block. Keep unmatched, swapped and cross-indexed definitions
+# in the outer system. The native elimination also verifies every edge.
+.local_report_pairs = function(index, selected_sets, reports) {
+  if (!length(reports)) return(character())
+  equations = vapply(index$equations, function(e) e$name, character(1))
+  eligible = function(name) {
+    id = index$variable_by_name[[name]]
+    row = which(equations == paste0("e_", name))
+    if (is.null(id) || length(row) != 1L) return(FALSE)
+    v = index$variables[[id]]
+    e = index$equations[[row]]
+    if (isTRUE(v$exogenous) || length(v$exceptions) ||
+        !identical(e$sets, v$sets) ||
+        !identical(utils::tail(e$sets, length(selected_sets)), selected_sets) ||
+        any(vapply(e$domains, function(d) !is.null(d$predicate), logical(1)))) {
+      return(FALSE)
+    }
+    indices = vapply(e$domains, function(d) d$index, character(1))
+    if (length(e$lhs_terms) != 1L || e$lhs_terms[[1L]]$ref$name != name) return(FALSE)
+    all(vapply(e$terms, function(term) {
+      ref = term$ref
+      if (ref$name %in% c("pop", "ppriv")) return(TRUE)
+      ref$name %in% c(name, reports[[name]]) && !length(term$sums) &&
+        all(vapply(ref$indices, is.name, logical(1))) &&
+        identical(vapply(ref$indices, as.character, character(1)), indices)
+    }, logical(1)))
+  }
+  names(reports)[vapply(names(reports), eligible, logical(1))]
+}
+
 sparse_elimination_family = function(index, state, selected_sets,
-                                     variable_names, equation_names) {
+                                     variable_names, equation_names,
+                                     reports = character()) {
+  paired = .local_report_pairs(index, selected_sets, reports)
+  if (length(paired)) {
+    variable_names = c(variable_names, paired)
+    equation_names = c(equation_names, paste0("e_", paired))
+  }
   inverse = integer(index$endogenous_count)
   inverse[index$column_order] = seq_along(index$column_order)
   row_group = rep.int(-1L, index$equation_count)
@@ -154,13 +191,16 @@ sparse_gtap_elimination_partition = function(index, state) {
     c("qfd", "qfm", "pfd", "pfm", "ps", "qca", "pca", "pfa",
       "qfa", "afa"),
     c("e_qfa", "e_qfd", "e_qfm", "e_pfa", "e_afa", "e_qca",
-      "e_ps", "e_pca", "e_pfd", "e_pfm")
+      "e_ps", "e_pca", "e_pfd", "e_pfm"),
+    reports = c(cntqca = "qca", cntqfm = "qfm", cntqfd = "qfd", cnttech_af = "afa")
   )
   bilateral = sparse_elimination_family(
     index, state, c("comm", "reg", "reg"),
     c("qxs", "pfob", "pcif", "pmds", "ptrans", "qtmfsd", "atmfsd"),
     c("e_qxs", "e_ptrans", "e_pfob", "e_pcif", "e_pmds",
-      "e_qtmfsd", "e_atmfsd")
+      "e_qtmfsd", "e_atmfsd"),
+    reports = c(cntqxs = "qxs", cntqms = "qxs", cnttech_atmfsd = "atmfsd",
+                cnttech_ams = "ams")
   )
   row_group = production$row_group
   column_group = production$column_group
@@ -189,7 +229,9 @@ sparse_gtap_elimination_partition = function(index, state) {
       index, state, c("acts", "reg"),
       c("pes", "qes", "peb", "qfe", "pfe", "afe"),
       c("e_qfe", "e_afe", "e_pfe", "e_pes", "e_peb",
-        "e_qes1", "e_qes2", "e_qes3")
+        "e_qes1", "e_qes2", "e_qes3"),
+      reports = c(pfactreal = "pes", cntqea = "qes", cntqfe = "qfe",
+                  cnttech_afe = "afe")
     ),
     error = function(error) NULL
   )
@@ -239,7 +281,100 @@ sparse_gtap_elimination_partition = function(index, state) {
        retained = length(unique(retained)))
 }
 
-sparse_btf_solve = function(A, rhs, lu_order = 3L) {
+# Resolve one coordinate without materializing labels for the entire model.
+# Equations enumerate the last domain fastest, variables the first.
+.btf_pivot_labels = function(index, row, column) {
+  equation = paste("row", row)
+  for (e in index$equations) {
+    if (row < e$row_start || row > e$row_end) next
+    local = row - e$row_start + 1L
+    if (!length(e$domains)) {
+      equation = paste0(e$name, "[]")
+    } else if (any(vapply(e$domains, function(d) !is.null(d$predicate), logical(1)))) {
+      equation = sprintf("%s[qualified row %s]", e$name, local)
+    } else {
+      sets = lapply(e$domains, function(d) index$sets[[d$set]]$values)
+      pos = rev(as.vector(arrayInd(local, rev(lengths(sets)))))
+      values = mapply(`[[`, sets, pos, USE.NAMES = FALSE)
+      equation = sprintf('%s["%s"]', e$name, paste(values, collapse = '","'))
+    }
+    break
+  }
+  endo = index$column_order[[column]]
+  swap = match(endo, index$swaps$column)
+  variable = paste("column", endo)
+  if (!is.na(swap)) {
+    variable = index$swaps$labels[[swap]]
+  } else {
+    for (v in index$variables) {
+      if (isTRUE(v$exogenous) || endo < v$endo_start || endo >= v$endo_start + v$n) next
+      variable = sparse_variable_label(v, endo - v$endo_start + 1L, index)
+      break
+    }
+  }
+  list(equation = equation, variable = variable)
+}
+
+.sparse_schur_progress = function(fmt, ...) {
+  if (isTRUE(getOption("GEModelR.sparse.schur_progress", FALSE))) {
+    message(sprintf("[%s] %s", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+                    sprintf(fmt, ...)))
+  }
+}
+
+.btf_block_factor = function(local, order, block, rows, columns, evidence) {
+  initial = tryCatch(.checked_block_lu(local, order),
+                     GEModelR_weak_block_pivot = identity)
+  if (!inherits(initial, "GEModelR_weak_block_pivot")) {
+    return(list(factor = initial, rows = 1, columns = 1))
+  }
+  # Undo the LU and block permutations only for the affected coordinates.
+  locate = function(pivot) {
+    pivot$row = rows[[pivot$row]]
+    pivot$column = columns[[pivot$column]]
+    if (is.function(evidence$label)) {
+      labels = evidence$label(pivot$row, pivot$column)
+      pivot$equation = labels$equation
+      pivot$variable = labels$variable
+    }
+    pivot
+  }
+  describe = function(pivot) {
+    sprintf("pivot %.6e / %.6e = %.6e (row %s, column %s%s)",
+            pivot$magnitude, pivot$scale, pivot$relative,
+            pivot$row, pivot$column, if (is.null(pivot$equation)) "" else
+              sprintf(", equation %s, variable %s", pivot$equation, pivot$variable))
+  }
+  original = locate(initial$pivot)
+  .sparse_schur_progress("BTF block %s rejected %s. Retrying after equilibration.",
+                         block, describe(original))
+  # The condition holds only scalars. Release the failed LU before
+  # allocating another large factor in Matrix's native workspace.
+  if (nrow(local) >= 100000L) gc(verbose = FALSE)
+  retry = tryCatch({
+    scaled = .sparse_equilibrate(local)
+    .checked_block_lu(scaled$matrix, order, details = TRUE)
+  }, error = identity)
+  if (inherits(retry, "error")) {
+    reason = conditionMessage(retry)
+    if (inherits(retry, "GEModelR_weak_block_pivot")) {
+      reason = paste(reason, describe(locate(retry$pivot)))
+    }
+    stop(sprintf("Original %s. Equilibrated LU failed. %s",
+                 describe(original), reason), call. = FALSE)
+  }
+  balanced = locate(retry$pivot)
+  if (!is.null(evidence)) {
+    evidence$retries = evidence$retries + 1L
+    evidence$last_retry = list(block = block, size = nrow(local),
+                               original = original, equilibrated = balanced)
+  }
+  .sparse_schur_progress("BTF block %s passed after equilibration with %s.",
+                         block, describe(balanced))
+  list(factor = retry$factor, rows = scaled$row_scale, columns = scaled$column_scale)
+}
+
+sparse_btf_solve = function(A, rhs, lu_order = 3L, evidence = NULL) {
   if (!inherits(A, "sparseMatrix") || nrow(A) != ncol(A)) {
     stop("BTF solver requires a square sparse matrix", call. = FALSE)
   }
@@ -248,6 +383,14 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
   if (!check_rank && (length(rhs) != nrow(A) || any(!is.finite(rhs)))) {
     stop("BTF solver received an invalid right-hand side", call. = FALSE)
   }
+  if (!inherits(A, "dgCMatrix")) {
+    A = methods::as(methods::as(methods::as(A, "dMatrix"), "generalMatrix"),
+                    "CsparseMatrix")
+  }
+  if (!is.finite(Matrix::norm(A, type = "M"))) {
+    stop("BTF factorization failed due to non-finite coefficients", call. = FALSE)
+  }
+  .sparse_schur_progress("BTF decomposing %s rows", nrow(A))
   decomposition = Matrix::dmperm(A, nAns = 4L, seed = 0L)
   row_sizes = diff(decomposition$r)
   column_sizes = diff(decomposition$s)
@@ -290,8 +433,13 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
       rows = row_start:row_end
       columns = column_start:column_end
       local = permuted[rows, columns, drop = FALSE]
+      if (size >= 10000L) {
+        .sparse_schur_progress("BTF factoring block %s (%s rows, %s entries)",
+                               block, size, length(local@x))
+      }
       factor = tryCatch(
-        .checked_block_lu(local, lu_order),
+        .btf_block_factor(local, lu_order, block, decomposition$p[rows],
+                          decomposition$q[columns], evidence),
         error = function(error) error
       )
       if (inherits(factor, "error")) {
@@ -304,8 +452,10 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
         rm(local, factor)
         next
       }
+      # For B = Dr A Dc, solve B y = Dr b and propagate x = Dc y.
       local_solution = tryCatch(
-        as.numeric(Matrix::solve(factor, permuted_rhs[rows])),
+        as.numeric(Matrix::solve(factor$factor, permuted_rhs[rows] * factor$rows)) *
+          factor$columns,
         error = function(error) error
       )
       if (inherits(local_solution, "error") ||
@@ -326,6 +476,7 @@ sparse_btf_solve = function(A, rhs, lu_order = 3L) {
       rm(local, factor, local_solution)
     }
   }
+  .sparse_schur_progress("BTF passed for %s blocks", length(row_sizes))
   if (check_rank) return(invisible(TRUE))
   result = numeric(length(solution))
   result[decomposition$q] = solution
@@ -468,6 +619,7 @@ sparse_exact_structured_solve = function(A, rhs, partition,
     )
     stage_diagnostics[[stage_id]] = list(
       applied = TRUE, eliminated_groups = effective$n_groups,
+      equilibrated_groups = result$equilibrated_groups,
       swapped_columns = matched$swapped,
       unmatched_groups = matched$retained,
       eliminated_dimension = nrow(current_A) - result$kept_dimension,
@@ -486,6 +638,14 @@ sparse_exact_structured_solve = function(A, rhs, partition,
     rm(result)
   }
   reduced_diagnostics = list()
+  btf = new.env(parent = emptyenv())
+  btf$retries = 0L
+  if (!is.null(partition$btf_index)) {
+    btf$label = function(row, column) {
+      .btf_pivot_labels(partition$btf_index, original_rows[[row]],
+                        original_columns[[column]])
+    }
+  }
   if (identical(reduced_solver, "schur")) {
     external = partition$external
     if (is.null(external)) {
@@ -547,7 +707,8 @@ sparse_exact_structured_solve = function(A, rhs, partition,
       } else tolerance,
       true_residual_frequency = getOption(
         "GEModelR.sparse.schur_true_residual_frequency", 1L
-      )
+      ),
+      btf = btf
     )
     if (!isTRUE(reduced_result$converged)) {
       stop(sprintf(
@@ -563,8 +724,9 @@ sparse_exact_structured_solve = function(A, rhs, partition,
     gc(verbose = FALSE)
   } else {
     memory = .sparse_reduced_memory(partition, records, current_A, current_rhs)
-    reduced_solution = sparse_btf_solve(current_A, current_rhs, lu_order)
+    reduced_solution = sparse_btf_solve(current_A, current_rhs, lu_order, btf)
   }
+  reduced_diagnostics$btf = list(retries = btf$retries, last_retry = btf$last_retry)
   solution = reduced_solution
   if (length(records)) for (stage_id in rev(seq_along(records))) {
     record = records[[stage_id]]

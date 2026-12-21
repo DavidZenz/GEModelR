@@ -23,6 +23,47 @@ that linear system. The model still checks the original equations.
 For a rejected solve, check for dependent constraints and incompatible
 units before changing the closure.
 
+## Inspect a weak pivot in a structured solve
+
+The structured backends check diagonal blocks of the block triangular
+form (BTF) after elimination. A finite, nonzero LU pivot below the relative
+threshold of `1e-12` triggers one retry on that block. The solver divides
+each row by its absolute sum, then does the same for the resulting columns.
+The same threshold applies to the new factorization. A failed LU, a zero
+pivot or a lost coefficient stops the solve. The final residual always uses
+the original equations and units.
+
+Both iterative Schur backends apply the same row-then-column scaling to
+the reduced system before building the commodity and regional factors.
+Forming the Schur complement can change the relative magnitudes again.
+The solvers scale each new regional and global preconditioner block
+independently and undo that scaling when applying its inverse.
+Matching GTAP contribution equations and real factor returns are solved
+in their local blocks and reconstructed along with the other variables.
+These equations remain part of the full residual check.
+
+During local elimination, a finite, nonzero weak pivot also triggers a
+row-then-column retry. The solver uses the same scales in Schur products
+and back substitution. A block that still fails stays in the reduced
+system. Each entry of `solver_diagnostics$stage_diagnostics` for an
+applied stage reports how many local blocks passed on retry in
+`equilibrated_groups` and how many were retained in `singular_groups`.
+
+With detailed diagnostics, inspect
+`model$lastDiagnostics$solver_diagnostics$reduced_diagnostics$btf`.
+`retries` counts rechecked blocks in the last linear system. When present,
+`last_retry` gives the block number and size, plus the weakest pivot before
+and after scaling. The row and column refer to the reduced system. The
+equation and variable identify the original model coordinates, which may
+differ between factorizations. A qualified equation reports its local row.
+Set `options(GEModelR.sparse.schur_progress = TRUE)` to see large BTF
+blocks, pivot retries and Schur regional batches during a long solve.
+
+A successful retry says whether the solver could factor the scaled block.
+Check the GTAP input accounts separately before solving. See
+`vignette("gtap-scenarios", package = "GEModelR")` for the scenario checks
+and optional freight adjustment.
+
 The examples below use the small generated fixture shared with the other
 vignettes.
 
@@ -117,6 +158,22 @@ model$lastDiagnostics[c(
 )]
 ```
 
+The three-region example uses Matrix, so the following code prints only the
+full-system residual. Run the same code after a structured solve with
+`diagnostics = TRUE` to see the last weak pivot before and after scaling
+if a BTF block needed a retry.
+
+```{r inspect-btf}
+diagnostics = model$lastDiagnostics
+btf = diagnostics$solver_diagnostics$reduced_diagnostics$btf
+if (isTRUE(btf$retries > 0)) {
+  retry = btf$last_retry
+  print(retry$original[c("equation", "variable", "relative", "threshold")])
+  print(retry$equilibrated[c("equation", "variable", "relative", "threshold")])
+}
+diagnostics$max_full_relative_residual
+```
+
 For the stable field list and failure statuses, see the
 ```{r package-help-link, results='asis', echo=FALSE}
 # pkgdown sets IN_PKGDOWN while rendering articles.
@@ -130,14 +187,13 @@ cat(sprintf("[GEModelR package help](%s)", helpPage))
 Diagnostics add evidence to the record; they do not change which backend was
 requested or permit fallback.
 
-Every accepted sparse solution passes the full-system check
-$\lVert A x-b\rVert_2 / \max(1,\lVert b\rVert_2)$ at the documented
-residual tolerance. Scaled arithmetic forms this ratio without overflowing
-the denominator. Invalid products or non-finite residual entries fail before
-state is committed. An absolute L2 diagnostic can be infinite when its exact
-value exceeds the double range; acceptance still requires a finite scaled
-relative residual. Small RHS vectors retain the existing absolute-tolerance
-semantics.
+For a nonzero right-hand side, the full-system check compares
+$\lVert A x-b\rVert_2 / \lVert b\rVert_2$ with the residual tolerance
+(by default `2e-7`). The same relative check applies to tiny shocks. A zero
+right-hand side requires an exactly zero residual. Scaled arithmetic forms
+the ratio without overflowing the denominator. The absolute L2 norm can
+exceed the range of a double, but acceptance requires a finite relative
+residual and finite entries in the matrix product and residual vector.
 
 The C++ backend carries only structural metadata between solves. Its keys
 include index/closure layout, sparse pattern, grouping and batching settings.

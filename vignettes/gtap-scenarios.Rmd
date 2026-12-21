@@ -40,7 +40,8 @@ model = GEModelR::GEModel$new()
 model$loadTablo(Sys.getenv("GEMODELR_GTAP_V7_TAB"))
 g = model$gtap()
 g$setStandardClosure()
-model$loadData(db, engine = "sparse")
+selected_db = db
+model$loadData(selected_db, engine = "sparse")
 before = g$checkBalance()
 print(before)
 ```
@@ -61,10 +62,52 @@ shortfall in another.
 
 ## Change a tariff
 
-```{r tariff, eval=FALSE}
+```{r preflight, eval=FALSE}
 shock = g$tariffShock("chm", "chn", "pol", percentagePoints = 5)
-plan = g$checkScenario(shock)
-if (!plan$passed) stop("Check the baseline, trade flows and active shocks")
+preview = g$checkScenario(shock)
+preview$accounts
+head(preview$freight)
+subset(preview$freight, shocked)
+```
+
+`failedCells` counts the coordinates outside tolerance in each account.
+The freight report covers all affected commodity, source and destination
+combinations. It marks those with active `tms` or `qxs` shocks. Use
+`strict = TRUE` before applying shocks to stop on a failed report.
+
+### Optional freight adjustment
+
+Skip this step unless the source data justify holding CIF and FOB fixed
+and attributing the difference to transport. This assumption can change
+the benchmark transport coefficients and the resulting simulation.
+
+```{r freight, eval=FALSE}
+adjustment = g$reconcileFreight()
+head(adjustment$changes)
+adjustment$accounts
+selected_db = adjustment$database
+model$loadData(selected_db, engine = "sparse")
+```
+
+For each route outside the default CIF tolerance, the helper multiplies
+every mode by `(VCIF - VFOB) / currentFreight`. This preserves the mode
+shares and any zero values. All other routes and the tariff powers stay
+unchanged. The helper stops if it cannot preserve the active modes or if
+any of the seven accounts still fail. It returns an in-memory copy and
+leaves the loaded model and source files unchanged. Reload the selected
+database to recompute derived coefficients and reapply any closure swaps.
+Use that same database for later refinements and replays.
+The original `db` remains available for an independent comparison.
+
+Freight redistribution changes the benchmark. A structured solver's
+automatic retry for a weak pivot scales the linear system and leaves the
+benchmark unchanged. See `vignette("diagnostics-memory-budgeting",
+package = "GEModelR")` to inspect the retry.
+
+### Check the selected baseline and solve
+
+```{r tariff, eval=FALSE}
+plan = g$checkScenario(shock, strict = TRUE)
 model$setShocks(shock)
 model$solveModel(engine = "sparse", iter = 1, steps = 1, diagnostics = TRUE)
 out = g$collectResults()
@@ -92,13 +135,13 @@ the mechanism. Check convergence with additional steps for policy work.
 
 A balanced database can still miss the requested duty. For example, on a
 synthetic three-region model, the one-step change was 5.628901 percentage
-points instead of five. Reload the original data for each attempt, reuse the
+points instead of five. Reload the selected baseline for each attempt, reuse the
 same shock and watch the gap shrink. Stop if the tariff or accounts fail.
 
 ```{r refine, eval=FALSE}
 for (steps in list(c(1, 3), c(2, 4, 6), c(4, 8, 12))) {
   model$setShocks(NULL)
-  model$loadData(db, engine = "sparse")
+  model$loadData(selected_db, engine = "sparse")
   model$setShocks(shock)
   model$solveModel(engine = "sparse", iter = 3, steps = steps)
   replay = g$checkReplay(plan)

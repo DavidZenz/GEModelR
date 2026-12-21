@@ -146,6 +146,64 @@ test_that("structured FGMRES requires a uniquely identified closure", {
   }
 })
 
+test_that("structured backends recheck weak pivots and retain scalar evidence", {
+  lines = c(
+    "set comm (goods);", "set acts (industry);", "set reg (north,south);",
+    "variable (change) a;", "variable (change) x;", "variable (change) y;",
+    "variable (change)(all,c,comm)(all,t,acts)(all,r,reg) qfd(c,t,r);",
+    "variable (change)(all,c,comm)(all,s,reg)(all,r,reg) qxs(c,s,r);",
+    "variable (change)(all,t,acts)(all,r,reg) pes(t,r);",
+    "variable (change)(all,c,comm) z(c);",
+    "variable (change)(all,c,comm) cost(c);",
+    "variable (change)(all,r,reg) v(r);",
+    "variable (change)(all,c,comm)(all,t,acts)(all,r,reg) cntqfd(c,t,r);",
+    "variable (change)(all,c,comm)(all,s,reg)(all,r,reg) cntqxs(c,s,r);",
+    "variable (change)(all,c,comm)(all,s,reg)(all,r,reg) cntqms(c,s,r);",
+    "variable (change)(all,t,acts)(all,r,reg) pfactreal(t,r);",
+    "equation e_qfd (all,c,comm)(all,t,acts)(all,r,reg) qfd(c,t,r) = 2 * a + x;",
+    "equation e_qxs (all,c,comm)(all,s,reg)(all,r,reg) qxs(c,s,r) = a;",
+    "equation e_pes (all,t,acts)(all,r,reg) pes(t,r) = a;",
+    "equation e_cntqfd (all,c,comm)(all,t,acts)(all,r,reg) cntqfd(c,t,r) = 0.5 * qfd(c,t,r);",
+    "equation e_cntqxs (all,c,comm)(all,s,reg)(all,r,reg) cntqxs(c,s,r) = 2 * qxs(c,s,r);",
+    # The reversed trade flow must stay outside the local block.
+    "equation e_cntqms (all,c,comm)(all,s,reg)(all,r,reg) cntqms(c,s,r) = qxs(c,r,s);",
+    "equation e_pfactreal (all,t,acts)(all,r,reg) pfactreal(t,r) = 3 * pes(t,r);",
+    "equation commodity (all,c,comm) z(c) = x;",
+    "equation value (all,c,comm) 1e14 * cost(c) = a;",
+    "equation region (all,r,reg) v(r) = a;",
+    'equation first 2.5 * x + y = cntqfd("goods","industry","north");',
+    "equation second 1e-14 * x + 2e-14 * y = 5e-14 * a;"
+  )
+  for (backend in c("StructuredSchur", "StructuredSchurFGMRES", "StructuredSchurFGMRESCpp")) {
+    model = load_from_tablo(lines, "a")
+    model$setShocks(c("a[]" = 1))
+    model$solveModel(iter = 1L, steps = 1L, diagnostics = TRUE, postsim = FALSE,
+                     engine = "sparse", backend = backend)
+    expect_equal(unname(model$solution[c("x[]", "y[]")]), c(-1, 3), tolerance = 1e-10)
+    expect_equal(model$solution[['cost["goods"]']] * 1e14, 1, tolerance = 1e-10)
+    reports = c('cntqfd["goods","industry","north"]', 'cntqxs["goods","south","north"]',
+                'cntqms["goods","south","north"]', 'pfactreal["industry","north"]')
+    expect_equal(unname(model$solution[reports]), c(0.5, 2, 1, 3), tolerance = 1e-10)
+    stages = model$lastDiagnostics$solver_diagnostics$stage_diagnostics
+    expect_equal(vapply(stages, `[[`, numeric(1), "eliminated_dimension"), c(12, 4))
+    expect_lt(model$lastDiagnostics$max_full_relative_residual, 2e-7)
+    expect_gt(model$lastDiagnostics$estimated_memory$estimated_retry_bytes, 0)
+    btf = model$lastDiagnostics$solver_diagnostics$reduced_diagnostics$btf
+    expect_identical(btf$retries, 1L)
+    expect_identical(btf$last_retry$original$equation, "second[]")
+    expect_identical(btf$last_retry$original$variable, "y[]")
+    expect_lt(btf$last_retry$original$relative, 1e-12)
+    expect_gte(btf$last_retry$equilibrated$relative, 1e-12)
+    expect_false(contains_external_pointer(btf))
+    path = withr::local_tempfile()
+    model$saveState(path)
+    restored = GEModel$new()
+    restored$loadState(path)
+    expect_identical(restored$lastDiagnostics$solver_diagnostics$reduced_diagnostics$btf,
+                     btf)
+  }
+})
+
 test_that("TABLO unary signs bind before powers across equations and updates", {
   lines = c("coefficient scale;", "formula (initial) scale = -2^2;",
             "coefficient stock;", "formula (initial) stock = 100;",

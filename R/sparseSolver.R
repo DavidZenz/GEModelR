@@ -3486,6 +3486,10 @@ sparse_estimate_memory = function(model, index, engine = "sparse",
   # balanced matrix, log pattern, scaling vectors and replacement factor.
   retry = if (backend == "Matrix") {
     factor_bytes + 3 * matrix_bytes + 16 * rhs_bytes
+  } else if (structured) {
+    # BTF discards the original factor before retrying. Reserve the scaled
+    # sparse block, per-entry divisors and row/column scaling vectors.
+    2 * matrix_bytes + 2 * rhs_bytes
   } else 0
   sparse_copies = if (structured) 3 * matrix_bytes else matrix_bytes
   peak = input_bytes + variable_bytes + triplet_bytes + sparse_copies +
@@ -3565,6 +3569,11 @@ sparse_check_budget = function(estimate, budget) {
   emitted = sparse_emit_system(state, index, shocks)
   index = emitted$index
   coefficient_matrix = emitted$A
+  if (!is.null(structured_partition)) {
+    structured_partition$btf_index = index[c(
+      "sets", "equations", "variables", "column_order", "swaps"
+    )]
+  }
   if (identical(backend, "Matrix")) {
     choice = .sparse_order_decision(index, emitted$nnz, reduction)
     backend_preflight$capability_evidence[names(choice)] = choice

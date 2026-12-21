@@ -157,6 +157,24 @@ and human approval.
 
 ## Compatibility boundary
 
+### Upgrading from 0.3.0 to 0.4.0
+
+The default engine, closure and shock interfaces are unchanged. Weak nonzero
+pivots in structured solves trigger an automatic retry with row and column
+scaling. The solver still checks the original equations at the same tolerance.
+See the [diagnostics guide](vignettes/diagnostics-memory-budgeting.Rmd).
+
+`g = model$gtap()` exposes two choices for a fresh scenario. Use
+`g$checkScenario(shocks)` to inspect the accounts and freight discrepancies,
+or pass `strict = TRUE` to stop on failure. If the underlying data support
+holding CIF and FOB fixed, `g$reconcileFreight()` returns an adjusted copy.
+[Reload and recheck the selected baseline](vignettes/gtap-scenarios.Rmd)
+before solving. GEModelR never redistributes freight automatically.
+
+Version 0.4.0 can restore 0.3.0 checkpoints, including coordinate swaps,
+and retains support for 0.1.0, 0.1.1 and 0.2.0. Saving again writes a
+0.4.0 checkpoint. Keep the original file if you still use older versions.
+
 ### Upgrading from 0.2.0 to 0.3.0
 
 New calls to `loadData(inputs)` use sparse execution. If your script relied

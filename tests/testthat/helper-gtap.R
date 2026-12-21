@@ -81,3 +81,34 @@ gtapShipment = function(scale = 1, nRegions = 3L, nGoods = 4L) {
   db$gtapdata = flows
   db
 }
+
+# Exercise the GTAP accounts, header mapping and shock coordinates without
+# an external TABLO file. Only the tariff and quantity equation is synthetic.
+gtapAccountingModel = function() {
+  db = gtapFixture()
+  sets = db$gtapsets[c("comm", "acts", "reg", "marg", "endw")]
+  text = vapply(names(sets), function(name) {
+    sprintf("Set %s (%s);", name, paste(sets[[name]], collapse = ","))
+  }, character(1))
+  aliases = c(makb = "makeb", maks = "makes", vtwr = "vtmfsd")
+  for (header in setdiff(names(db$gtapdata), c("dver", "dpsm", "evos", "vkb"))) {
+    field = if (header %in% names(aliases)) aliases[[header]] else header
+    axes = names(dimnames(db$gtapdata[[header]]))
+    indices = letters[8L + seq_along(axes)]
+    domains = paste(sprintf("(all,%s,%s)", indices, axes), collapse = "")
+    text = c(text,
+      sprintf("Coefficient %s %s(%s);", domains, field, paste(indices, collapse = ",")),
+      sprintf('Read %s from file gtapdata header "%s";', field, toupper(header)))
+  }
+  path = tempfile(fileext = ".tab")
+  on.exit(unlink(path))
+  writeLines(c(text,
+    "Variable (all,c,comm)(all,r,reg)(all,s,reg) tms(c,r,s);",
+    "Variable (all,c,comm)(all,r,reg)(all,s,reg) qxs(c,r,s);",
+    "Equation trade (all,c,comm)(all,r,reg)(all,s,reg) qxs(c,r,s) = -tms(c,r,s);"
+  ), path)
+  model = GEModel$new()
+  model$loadTablo(path)
+  model$setClosure("tms")
+  model
+}

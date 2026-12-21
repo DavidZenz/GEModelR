@@ -12,6 +12,11 @@ data for an older workflow. For 0.2.0, select sparse explicitly at load and
 solve time. Matrix is the general sparse backend. The structured R backends
 require a recognized GTAP-family layout.
 
+GEModelR 0.4.0 adds [GTAP freight checks](articles/gtap-scenarios.html)
+and [diagnostics for automatic weak pivot retries](articles/diagnostics-memory-budgeting.html).
+Freight redistribution requires an explicit request and returns a copy of
+the inputs for review.
+
 Native C++ kernels optimize sparse operations. The separately named
 `StructuredSchurFGMRESCpp` backend is compatibility-only, and its A/B benchmark
 is development and qualification material rather than a production solver

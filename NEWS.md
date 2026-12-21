@@ -1,3 +1,24 @@
+# GEModelR 0.4.0
+
+- GTAP scenario checks now list every CIF discrepancy beyond tolerance
+  and flag routes with active trade shocks. Use `strict = TRUE` to stop
+  on a failed check. The optional `reconcileFreight()` helper returns a
+  copy of the inputs with freight redistributed in the original mode
+  shares, provided all seven accounts pass.
+- Structured solvers retry weak nonzero LU pivots during elimination and
+  block triangular factorization (BTF) after scaling the affected block.
+  BTF diagnostics identify the equation, variable and relative pivot
+  before and after the retry. Rank and full-system residual tolerances are
+  unchanged.
+- The Schur solvers compute column scales after applying row scales, so
+  a change of units no longer scales a dominant coefficient twice. They
+  also equilibrate each new regional and global preconditioner block.
+- Structured GTAP solves now include matching detailed contribution and
+  real factor return equations in local elimination. This reduces the
+  Schur workspace while preserving those outputs through back substitution.
+- `loadState()` reads checkpoints from 0.1.0, 0.1.1, 0.2.0 and 0.3.0,
+  including coordinate swaps saved by 0.2.0 and 0.3.0.
+
 # GEModelR 0.3.0
 
 - **Breaking change.** `loadData()` now defaults to the sparse engine and

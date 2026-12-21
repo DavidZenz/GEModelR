@@ -61,6 +61,45 @@ test_that("small scaled pivots and shocks survive native reconstruction", {
   }
 })
 
+test_that("local elimination uses balanced factors in products and reconstruction", {
+  # A weak two-row block is followed by a well-scaled singleton. Both
+  # contribute to the last row, which stays in the reduced system.
+  block = rbind(c(2, 1, 0, 1), c(1, 2, 0, 2),
+                c(0, 0, 4, 1), c(1, 1, 1, 7))
+  groups = c(0L, 0L, 1L, -1L)
+  x = c(2, 3, 4, 1)
+  for (r in c(1e-14, 1, 1e14)) {
+    for (s in c(1e-14, 1, 1e14)) {
+      rows = c(r, 1, 1, 1)
+      columns = c(1, s, 1, 1)
+      A = Matrix::Matrix(t(columns * t(block * rows)), sparse = TRUE)
+      rhs = as.numeric(block %*% x) * rows
+      reduced = GEModelR_eliminate_blocks(A, rhs, groups, groups, 2L, 1e-12)
+      expect_true(reduced$ok)
+      expect_equal(reduced$equilibrated_groups, as.integer(r != 1 || s != 1))
+      expect_equal(as.numeric(reduced$A), 5.75, tolerance = 1e-12)
+      y = as.numeric(Matrix::solve(reduced$A, reduced$rhs))
+      ans = GEModelR_reconstruct_blocks(A, rhs, y, groups, groups, 2L, 1e-12)
+      expect_equal(ans * columns, x, tolerance = 1e-12)
+      expect_lt(sparse_true_residual(A, ans, rhs)$relative_l2, 1e-12)
+    }
+  }
+})
+
+test_that("unsafe local blocks remain in the reduced system", {
+  groups = c(0L, 0L, -1L)
+  for (values in list(c(1, 1, 1, 1), c(1, 1, 1, 1 + 1e-14),
+                      c(1e300, 1, 1e-300, 2))) {
+    A = Matrix::sparseMatrix(i = c(1L, 2L, 1L, 2L, 3L),
+                             j = c(1L, 1L, 2L, 2L, 3L), x = c(values, 1))
+    result = GEModelR_eliminate_blocks(A, numeric(3), groups, groups, 1L, 1e-12)
+    expect_false(result$ok)
+    expect_identical(result$singular_groups, 0L)
+    expect_error(GEModelR_reconstruct_blocks(A, numeric(3), 0, groups, groups,
+                                             1L, 1e-12), "singular")
+  }
+})
+
 test_that("full structured convergence uses a finite scaled residual ratio", {
   A = as(Matrix::Diagonal(4L), "generalMatrix")
   groups = c(0L, 0L, 1L, 2L)
